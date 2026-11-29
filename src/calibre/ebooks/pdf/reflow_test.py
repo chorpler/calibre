@@ -18,12 +18,14 @@ import re
 import unittest
 from typing import TYPE_CHECKING
 
-from calibre.ebooks.pdf.reflow import Image, Page, PDFDocument, line_and_para_space
+from calibre.ebooks.pdf.reflow import Image, Page, PDFDocument, align_page_margins, line_and_para_space
 from calibre.ptempfile import TemporaryDirectory
 from calibre.utils.icu import logical_to_visual
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from lxml.etree import _Element
 
     from calibre.ebooks.conversion.utils import HeuristicProcessor
 
@@ -150,6 +152,25 @@ class TestSingleColumn(unittest.TestCase):
         # there is no text to the right of it
         self.check_not_split([(10, 10 + i * 20, 200 + (i % 3) * 40, f'Line {i}') for i in range(10)])
 
+    def test_word_gaps_that_nearly_line_up(self) -> None:
+        # The gaps between words of each line overlap in a narrow strip of the
+        # page, but the words after them start at different places, unlike
+        # the lines of a column
+        fragments = []
+        for i, (end, start) in enumerate([(205, 225), (210, 222), (208, 230), (203, 224)] * 3):
+            fragments.append((10, 10 + i * 20, end - 10, f'Some words of line {i} of a page'))
+            fragments.append((start, 10 + i * 20, 210, f'and more words of the line {i}'))
+        self.check_not_split(fragments)
+
+    def test_aligned_spaces_in_monospaced_text(self) -> None:
+        # A space that lines up from one line to the next, as in code, is not
+        # a narrow gutter, however the text around it lines up
+        fragments = []
+        for i in range(10):
+            fragments.append((10, 10 + i * 20, 161, f'value_of_assignment_{i:03d}'))
+            fragments.append((178, 10 + i * 20, 210, f'= compute_value({i}, x, y)'))
+        self.check_not_split(fragments)
+
 
 class TestColumnDetection(unittest.TestCase):
     def test_two_columns(self) -> None:
@@ -190,6 +211,62 @@ class TestColumnDetection(unittest.TestCase):
         page = build(fragments)
         self.assertEqual(3, page.column_count)
         self.assertEqual([f'text of the {n} column {i}' for n in names for i in range(6)], texts_of(page))
+
+    def test_parts_of_a_line_with_different_tops_stay_together(self) -> None:
+        # A word in small capitals is a little lower than the rest of its line,
+        # which shares its row with an element spanning the gutter, and the
+        # parts of the line are not split between the bands above and below it
+        fragments: list[Fragment] = [
+            (10, 10, 20, '“I', 12),
+            (34, 14, 40, 'have', 7),
+            (80, 10, 125, 'in my pocket a note', 12),
+            (226, 10, 224, 'spanning the gutter'),
+        ]
+        for i in range(1, 8):
+            fragments.append((10, 10 + i * 20, 200, f'{LEFT_LINE} {i}'))
+            fragments.append((250, 10 + i * 20, 200, f'{RIGHT_LINE} {i}'))
+        page = build(fragments)
+        self.assertEqual(2, page.column_count)
+        self.assertIn('“I have in my pocket a note', texts_of(page))
+
+    def test_lines_reaching_into_a_narrow_gutter_stay_in_their_columns(self) -> None:
+        # The lines of both columns of a row reach into the gutter, as
+        # protruding punctuation can, but are not one line spanning it
+        fragments: list[Fragment] = []
+        for i in range(8):
+            fragments.append((10, 10 + i * 20, 200 + (4 if i == 3 else 0), f'{LEFT_LINE} {i}-'))
+            fragments.append((224 - (4 if i == 3 else 0), 10 + i * 20, 200, f'“{RIGHT_LINE} {i}'))
+        page = build(fragments)
+        self.assertEqual(2, page.column_count)
+        self.assertEqual([(0, 0)] * 8 + [(0, 1)] * 8, [t.column for t in page.texts])
+
+    def test_justified_words_in_last_column_are_not_floated_right(self) -> None:
+        # pdftohtml can split the justified lines of a narrow column at its
+        # wide spaces, and the end of the lines of the last column is at the
+        # right margin of the page, which is not right aligned text
+        fragments: list[Fragment] = []
+        for i in range(8):
+            fragments.append((10, 10 + i * 20, 200, f'{LEFT_LINE} {i}'))
+            # The wide space is in a different place on each line
+            end = 380 + (i % 3) * 3
+            fragments.append((250, 10 + i * 20, end - 250, f'the right column of {i}'))
+            fragments.append((end + 17, 10 + i * 20, 450 - end - 17, 'page'))
+        page = build(fragments)
+        self.assertEqual(2, page.column_count)
+        for t in page.texts:
+            self.assertNotIn('float:right', t.raw)
+
+    def test_narrow_gutter(self) -> None:
+        # LaTeX puts columns only about the height of a line apart. The lines
+        # of the right column start at the same left, apart from the first
+        # lines of paragraphs.
+        fragments: list[Fragment] = []
+        for i in range(8):
+            fragments.append((10, 10 + i * 20, 200, f'{LEFT_LINE} {i}'))
+            fragments.append((222 + (10 if i % 4 == 0 else 0), 10 + i * 20, 200, f'{RIGHT_LINE} {i}'))
+        page = build(fragments)
+        self.assertEqual(2, page.column_count)
+        self.assertEqual([f'{LEFT_LINE} {i}' for i in range(8)] + [f'{RIGHT_LINE} {i}' for i in range(8)], texts_of(page))
 
     def test_gutters(self) -> None:
         page = build(two_columns(), join=False)
@@ -262,6 +339,24 @@ class TestSpanningElements(unittest.TestCase):
         for text in texts_of(page):
             if 'Heading' in text:
                 self.assertEqual('A Full Width Heading Over The Page', text)
+
+    def test_heading_in_pieces_over_the_gutter_is_one_line(self) -> None:
+        # A heading in small capitals is split by pdftohtml into pieces of
+        # different sizes, which have to stay together to be joined into a
+        # line, though some of them are on either side of the gutter
+        fragments: list[Fragment] = [
+            (150, 5, 24, 'A S', 15),
+            (174, 9, 33, 'tudy', 7),
+            (211, 5, 5, 'I', 15),
+            (216, 9, 10, 'n', 7),
+            (231, 5, 8, 'S', 15),
+            (239, 9, 48, 'carlet', 7),
+        ]
+        fragments += [(x, 45 + i * 20, 200, f'{name} {i}') for i in range(6) for x, name in ((10, LEFT_LINE), (250, RIGHT_LINE))]
+        page = build(fragments)
+        self.assertEqual(2, page.column_count)
+        self.assertEqual('A Study In Scarlet', texts_of(page)[0])
+        self.assertEqual(13, len(page.texts), texts_of(page))
 
 
 class TestTables(unittest.TestCase):
@@ -375,6 +470,7 @@ class TestPageBoundaries(unittest.TestCase):
                 parts.append('<fontspec id="2" size="21" family="Caption" color="#000000"/>')
                 parts.append('<fontspec id="3" size="24" family="CourierNew" color="#000000"/>')
                 parts.append('<fontspec id="4" size="24" family="ABCDEF+NimbusMonL-Regu" color="#000000"/>')
+                parts.append('<fontspec id="5" size="72" family="Initial" color="#000000"/>')
             for left, top, width, text, font in fragments:
                 parts.append(f'<text top="{top}" left="{left}" width="{width}" height="29" font="{font}">{text}</text>')
             parts.append('</page>')
@@ -440,6 +536,167 @@ class TestPageBoundaries(unittest.TestCase):
         paras = [p for p in self.paragraph_texts(html) if self.BODY in p]
         self.assertEqual(1, len(paras), paras)
         self.assertEqual(8 * 24, paras[0].count(self.BODY))
+
+    def test_running_heads_without_page_numbers_are_removed(self) -> None:
+        # The title of the part of the book at the top of every page, which
+        # changes part way through the book, unlike a heading starting a page
+        pages = []
+        for num in range(8):
+            title = 'The First Story' if num < 4 else 'The Second Story'
+            heading = 'Chapter One' if num in (0, 4) else ''
+            pages.append([(750, 60, 300, title, 0)] + self.text_page(num, heading=heading))
+        html = self.convert(pages)
+        self.assertNotIn('The First Story', html)
+        self.assertNotIn('The Second Story', html)
+        self.assertEqual(2, html.count('Chapter One'))
+
+    def test_lines_at_top_of_pages_far_apart_are_not_running_heads(self) -> None:
+        pages = []
+        for num in range(9):
+            pages.append(([(750, 60, 300, 'A Repeated Title', 0)] if num % 4 == 0 else []) + self.text_page(num))
+        self.assertEqual(3, self.convert(pages).count('A Repeated Title'))
+
+    def hyphenated_paragraph(self, top: int, first: str, second: str) -> list[FontFragment]:
+        # A paragraph whose first line ends with first followed by a hyphen
+        # and whose second line starts with second
+        return [
+            (337, top, 1100, f'{self.BODY} and {first}-', 0),
+            (337, top + 35, 1100, f'{second} {self.BODY} again.', 0),
+            (337, top + 70, 500, 'The end of this paragraph.', 0),
+        ]
+
+    def test_words_split_over_two_lines_are_joined(self) -> None:
+        page = self.body_lines(150, 3, label='surrounding text with someunusualword and well-known words ')
+        page += self.hyphenated_paragraph(300, 'someunu', 'sualword')  # in the document
+        page += self.hyphenated_paragraph(450, 'well', 'known')  # in the document with the hyphen
+        page += self.hyphenated_paragraph(600, 'extraor', 'dinary')  # in the dictionary
+        page += self.hyphenated_paragraph(750, 'zorp', 'blatt')  # in neither
+        page += self.hyphenated_paragraph(900, 'self', 'Contained')  # not a lower case continuation
+        html = self.convert([page])
+        self.assertIn(' and someunusualword ', html)
+        self.assertIn(' and well-known ', html)
+        self.assertIn(' and extraordinary ', html)
+        self.assertIn(' and zorp-blatt ', html)
+        self.assertIn(' and self-Contained ', html)
+        self.assertNotIn('\x01', html)
+
+    def test_repeated_hyphen_of_a_wrapped_hyphenated_word(self) -> None:
+        # Polish and some other languages repeat the hyphen of a wrapped hyphenated word on the next line
+        page = self.body_lines(150, 3, label='surrounding text ')
+        page += [(337, 300, 1100, f'{self.BODY} and biało-', 0), (337, 335, 1100, f'-czerwony {self.BODY} again.', 0), (337, 370, 500, 'The end.', 0)]
+        page += [(337, 450, 1100, f'{self.BODY} and <i>well-</i>', 0), (337, 485, 1100, f'<i>-known</i> {self.BODY} again.', 0), (337, 520, 500, 'The end.', 0)]
+        html = self.convert([page])
+        self.assertIn(' and biało-czerwony ', html)
+        self.assertIn(' and <i>well-known</i> ', html)
+        self.assertNotIn('--', html)
+        # A name with both parts capitalized is joined, but a line that starts
+        # with a dash before a capital letter is dialogue, so keeps its dash
+        page = self.body_lines(150, 3, label='surrounding text ')
+        page += [(337, 300, 1100, f'{self.BODY} in Bielsko-', 0), (337, 335, 1100, f'-Biała {self.BODY} again.', 0), (337, 370, 500, 'The end.', 0)]
+        page += [(337, 450, 1100, f'{self.BODY} and self-', 0), (337, 485, 1100, f'-Yes {self.BODY} again.', 0), (337, 520, 500, 'The end.', 0)]
+        html = self.convert([page])
+        self.assertIn(' in Bielsko-Biała ', html)
+        self.assertIn('-Yes ', html)
+        self.assertNotIn('self-Yes', html)
+
+    def test_split_words_with_unicode_hyphen_and_markup(self) -> None:
+        page = self.body_lines(150, 3, label='surrounding text with someunusualword and emailed words ')
+        page += self.hyphenated_paragraph(300, 'someunu', 'sualword').copy()
+        # The hyphen character U+2010
+        page += [(337, 450, 1100, f'{self.BODY} and emai\u2010', 0), (337, 485, 1100, f'led {self.BODY} again.', 0), (337, 520, 500, 'The end.', 0)]
+        # Markup inside the first part of the word
+        page += [(337, 600, 1100, f'{self.BODY} and <i>some</i>unu-', 0), (337, 635, 1100, f'sualword {self.BODY} again.', 0), (337, 670, 500, 'The end.', 0)]
+        html = self.convert([page])
+        self.assertIn(' and emailed ', html)
+        self.assertIn(' and <i>some</i>unusualword ', html)
+
+    def test_split_words_in_the_text_of_ocr_programs(self) -> None:
+        # OCR programs, such as ABBYY FineReader, end lines with a soft hyphen, or with spaces after the hyphen
+        page = self.body_lines(150, 3, label='surrounding text with kriaučius in it ')
+        page += [(337, 300, 1100, f'{self.BODY} and per\u00ad', 0), (337, 335, 1100, f'sekiojimai {self.BODY} again.', 0), (337, 370, 500, 'The end.', 0)]
+        page += [(337, 450, 1100, f'{self.BODY} and kriau- ', 0), (337, 485, 1100, f'čius {self.BODY} again.', 0), (337, 520, 500, 'The end.', 0)]
+        page += [(337, 600, 1100, f'{self.BODY} and Valančius- ', 0), (337, 635, 1100, f'Žemaičių {self.BODY} again.', 0), (337, 670, 500, 'The end.', 0)]
+        html = self.convert([page])
+        self.assertIn(' and persekiojimai ', html)
+        self.assertIn(' and kriaučius ', html)
+        self.assertIn(' and Valančius- Žemaičių ', html)
+        self.assertNotIn('\u00ad', html)
+
+    def test_dash_with_space_at_the_end_of_a_line_keeps_the_space(self) -> None:
+        # A hyphen followed by a space at the end of a line, that is not where a word is split, is a dash between words
+        page = self.body_lines(150, 3, label='surrounding text ')
+        page += [(337, 300, 1100, f'{self.BODY} and klaikus- ', 0), (337, 335, 1100, f'šmėklų {self.BODY} again.', 0), (337, 370, 500, 'The end.', 0)]
+        html = self.convert([page])
+        self.assertIn(' and klaikus- šmėklų ', html)
+        self.assertNotIn('\x03', html)
+
+    def test_split_words_with_space_after_the_hyphen_in_markup(self) -> None:
+        # The space after the hyphen can be outside the markup around it
+        page = self.body_lines(150, 3, label='surrounding text with kriaučius in it ')
+        page += [(337, 300, 1100, f'{self.BODY} and <i>kriau-</i> ', 0), (337, 335, 1100, f'<i>čius</i> {self.BODY} again.', 0), (337, 370, 500, 'The end.', 0)]
+        page += [
+            (337, 450, 1100, f'{self.BODY} and <i>per\u00ad</i>', 0),
+            (337, 485, 1100, f'<i>sekiojimai</i> {self.BODY} again.', 0),
+            (337, 520, 500, 'The end.', 0),
+        ]
+        html = self.convert([page])
+        self.assertIn(' and <i>kriaučius</i> ', html)
+        self.assertIn(' and <i>persekiojimai</i> ', html)
+
+    def test_soft_hyphens_inside_words_are_not_word_breaks(self) -> None:
+        # A word with a soft hyphen in the middle of a line is the same word
+        # as one split there over two lines
+        page = self.body_lines(150, 3, label='surrounding text with para\u00adskiepio in it ')
+        page += [(337, 300, 1100, f'{self.BODY} and para- ', 0), (337, 335, 1100, f'skiepio {self.BODY} again.', 0), (337, 370, 500, 'The end.', 0)]
+        html = self.convert([page])
+        self.assertIn(' and paraskiepio ', html)
+
+    def test_hyphen_in_overlapping_parts_of_a_line_is_kept(self) -> None:
+        # Parts of a line that overlap a little are not a word split over two
+        # lines, even if the word without the hyphen is in the document
+        page = self.body_lines(150, 3, label='surrounding text with email in it ')
+        page += [(337, 300, 1000, f'{self.BODY} and an e-', 0), (1335, 300, 100, 'mail here', 0)]
+        page += [(337, 335, 1100, f'{self.BODY} again.', 0), (337, 370, 500, 'The end.', 0)]
+        self.assertIn('e-mail here', self.convert([page]))
+
+    def test_split_names_with_another_form_in_the_document_are_joined(self) -> None:
+        # A name with another form in the document is joined only at a hyphenation point
+        page = self.body_lines(150, 3, label='surrounding text with the quenzelmores and the zorpblattwoodstockade and the treehouse ')
+        page += self.hyphenated_paragraph(300, 'quen', 'zelmore')
+        page += self.hyphenated_paragraph(450, 'quenz', 'elmore')  # not a hyphenation point
+        page += self.hyphenated_paragraph(600, 'zorpb', 'lattwoodstock')  # only a longer word shares the start
+        page += self.hyphenated_paragraph(750, 'tree', 'houses')  # both parts are dictionary words, a compound
+        html = self.convert([page])
+        self.assertIn(' and quenzelmore ', html)
+        self.assertIn(' and quenz-elmore ', html)
+        self.assertIn(' and zorpb-lattwoodstock ', html)
+        self.assertIn(' and tree-houses ', html)
+
+    def test_repeated_table_headings_are_not_running_heads(self) -> None:
+        # The headings of the columns of a table that continues over several
+        # pages, just above its rows, are not a running head
+        pages = [self.text_page(num) for num in range(3)]
+        for num in range(8):
+            page: list[FontFragment] = [(337, 223, 1100, 'Date Description Amount', 0)]
+            page += [(337, 258 + i * 35, 1100, f'{num}-{i} payment for something {num * 10 + i}', 0) for i in range(20)]
+            pages.append(page)
+        self.assertEqual(8, self.convert(pages).count('Date Description Amount'))
+
+    def test_large_initial_letters(self) -> None:
+        # The space after a large initial letter is the same whether or not it
+        # is a word by itself, so the words of the document decide
+        page: list[FontFragment] = []
+        top = 150
+        for initial, rest in (('T', 'he story starts'), ('I', 'n the morning'), ('I', 'had not seen'), ('A', 'nother day')):
+            page.append((337, top, 40, initial, 5))
+            page.append((379, top, 1058, f'{rest} {self.BODY}', 0))
+            page.append((337, top + 35, 1100, f'In the end I said that {self.BODY}', 0))
+            page.append((337, top + 70, 500, 'The end of this paragraph.', 0))
+            top += 150
+        html = self.convert([page])
+        for expected in ('The story starts', 'In the morning', 'I had not seen', 'Another day'):
+            self.assertRegex(html, r'>' + expected[0] + r'(</span>)*' + re.escape(expected[1:]), html)
+        self.assertNotIn('\x02', html)
 
     def test_section_numbers_at_top_of_page_are_not_page_numbers(self) -> None:
         # Numbered section headings at the top of the body of some pages,
@@ -539,6 +796,60 @@ class TestPageBoundaries(unittest.TestCase):
             matching = [x for x in paras if f'Paragraph{p} ' in x]
             self.assertEqual(1, len(matching), paras)
             self.assertEqual(3, matching[0].count(self.BODY), matching[0])
+
+    def two_column_pages(self, continued: bool = False) -> list[list[FontFragment]]:
+        # Pages of two columns of paragraphs of four lines with an indented
+        # first line. If continued, the last paragraph of the left column of
+        # each page continues at the top of the right column.
+        pages: list[list[FontFragment]] = []
+        for page_num in range(2):
+            page: list[FontFragment] = []
+            for column, left in enumerate((150, 950)):
+                top = 150
+                for p in range(4):
+                    label = f'Para{page_num}{column}{p}'
+                    if continued and column == 1 and p == 0:
+                        # The rest of the last paragraph of the left column
+                        label = f'Para{page_num}03'
+                        page.append((left, top, 650, f'{label} line 4 some text of a column', 0))
+                    else:
+                        page.append((left + 40, top, 610, f'{label} line 0 some text of a column', 0))
+                    for i in range(1, 4):
+                        last_line = i == 3 and not (continued and column == 0 and p == 3)
+                        page.append((left, top + i * 35, 450 if last_line else 650, f'{label} line {i} some text of a column', 0))
+                    top += 4 * 35
+            pages.append(page)
+        return pages
+
+    def test_paragraphs_in_two_columns(self) -> None:
+        # The lines of a column are much less wide than the page, and the
+        # columns are at different lefts, but the lines of paragraphs with an
+        # indented first line are still joined, and the paragraphs of the
+        # right column are not taken to be right aligned
+        html = self.convert(self.two_column_pages())
+        self.assertNotIn('text-align:right', html)
+        self.assertIn('text-indent', html)
+        paras = self.paragraph_texts(html)
+        for page_num in range(2):
+            for column in range(2):
+                for p in range(4):
+                    label = f'Para{page_num}{column}{p}'
+                    matching = [x for x in paras if label in x]
+                    self.assertEqual(1, len(matching), paras)
+                    self.assertEqual(4, matching[0].count(label), matching[0])
+                    # Not joined to the paragraph in the next column
+                    self.assertEqual(4, matching[0].count('Para'), matching[0])
+
+    def test_paragraph_continued_in_next_column(self) -> None:
+        paras = self.paragraph_texts(self.convert(self.two_column_pages(continued=True)))
+        for page_num in range(2):
+            label = f'Para{page_num}03'
+            matching = [x for x in paras if label in x]
+            self.assertEqual(1, len(matching), paras)
+            self.assertEqual(8, matching[0].count(label), matching[0])
+            self.assertIn(f'{label} line 3 some text of a column {label} line 4', matching[0])
+            # The next paragraph of the right column is not part of it
+            self.assertNotIn(f'Para{page_num}11', matching[0])
 
     def list_items(self, top: int, labels: Sequence[str], lines: int = 3) -> list[FontFragment]:
         # Items with a label, and their text and following lines further right
@@ -1123,21 +1434,282 @@ class TestPageAnchorsSurviveHeuristics(unittest.TestCase):
         self.assertEqual(ans, '<p>The previous page ends in the middle of a sentence <a id=\'a"b\'></a><i id="x">that</i> continues here.</p>')
 
     def test_dehyphenating_a_word_across_pages(self) -> None:
-        from calibre.ebooks.conversion.preprocess import Dehyphenator
+        from unittest.mock import patch
+
+        import calibre.spell.dictionary as sd
+        from calibre.ebooks.conversion.preprocess import Dehyphenator, SpellingDictionary
         from calibre.utils.logging import default_log
 
+        # Enough distinct words to tell the language of the text from
+        story = (
+            '<p>It was a cold morning in the small village near the river, and the old farmer walked slowly along the narrow road '
+            'towards the market. He carried a heavy basket full of fresh apples, bread, cheese and eggs, which he hoped to sell '
+            'before noon, because his daughter was waiting at home with their young children for the money.</p>\n'
+        )
         html = '<p>The previous page ends in the middle of a hyphen-</p>\n<p id="page_2">ated word and the hyphenated text.</p>'
         ans = Dehyphenator(0, default_log)(html, 'html', 5)
         self.assertEqual(ans, '<p>The previous page ends in the middle of a <a id="page_2"></a>hyphenated word and the hyphenated text.</p>')
-        # The hyphen is kept for words not found elsewhere in the text
+        # A word not found elsewhere in the text is joined if it is in the spelling dictionary
+        html = story + '<p>The previous page ends in the middle of a hyphen-</p>\n<p id="page_2">ated word.</p>'
+        ans = Dehyphenator(0, default_log)(html, 'html', 5)
+        self.assertEqual(ans, story + '<p>The previous page ends in the middle of a <a id="page_2"></a>hyphenated word.</p>')
+        # The hyphen is kept for words neither in the text nor in the dictionary
+        html = story + '<p>The previous page ends in the middle of a zorpb-</p>\n<p id="page_2">latt word.</p>'
+        ans = Dehyphenator(0, default_log)(html, 'html', 5)
+        self.assertEqual(ans, story + '<p>The previous page ends in the middle of a <a id="page_2"></a>zorpb-latt word.</p>')
+        # A text too small to tell the language from does not use a dictionary
         html = '<p>The previous page ends in the middle of a hyphen-</p>\n<p id="page_2">ated word.</p>'
         ans = Dehyphenator(0, default_log)(html, 'html', 5)
         self.assertEqual(ans, '<p>The previous page ends in the middle of a <a id="page_2"></a>hyphen-ated word.</p>')
+
+        # The dictionary is chosen only once for all the passes and files of a conversion
+        with patch.object(sd, 'load_dictionary', wraps=sd.load_dictionary) as load:
+            spelling_dictionary = SpellingDictionary(default_log)
+            for i, word in enumerate(('hyphen-</p>\n<p>ated', 'extra-</p>\n<p>ordinary', 'remark-</p>\n<p>able')):
+                html = story.replace('cold', ('warm', 'wet', 'dry')[i]) + f'<p>A {word} word.</p>'
+                ans = Dehyphenator(0, default_log, spelling_dictionary)(html, 'html', 5)
+                self.assertIn(word.replace('-</p>\n<p>', ''), ans)
+            loads = load.call_count
+            self.assertGreater(loads, 0)
+            Dehyphenator(0, default_log, spelling_dictionary)(story + '<p>A hyphen-</p>\n<p>ated word.</p>', 'html', 5)
+            self.assertEqual(load.call_count, loads)
+
+        # Ties between dictionaries are broken the same way whatever their order
+        class Obj:
+            def __init__(self, words: set[str]) -> None:
+                self.recognized = words.__contains__
+
+        words = {'one', 'two', 'three'}
+        dics = {
+            (lc, cc): sd.Dictionary(sd.DictionaryLocale(lc, cc), frozenset(), f'/{lc}-{cc}.dic', '', True, None, None)
+            for lc, cc in (('eng', 'US'), ('eng', 'GB'), ('fra', 'FR'))
+        }
+        objs = {d.dicpath: Obj(set() if d.primary_locale.langcode == 'fra' else set(words)) for d in dics.values()}
+
+        def loaded(d: sd.Dictionary) -> sd.LoadedDictionary:
+            return sd.LoadedDictionary(d.primary_locale, d.locales, objs[d.dicpath], True, None, None)  # ty: ignore[invalid-argument-type] fake dictionary
+
+        for order in (list(dics.values()), list(reversed(dics.values()))):
+            with (
+                patch.object(sd, 'custom_dictionaries', return_value=frozenset()),
+                patch.object(sd, 'builtin_dictionaries', return_value=order),
+                patch.object(sd, 'load_dictionary', side_effect=loaded),
+            ):
+                d = sd.dictionary_recognizing_words(sorted(words), 0.8, default_log)
+            self.assertIsNotNone(d)
+            assert d is not None
+            self.assertEqual(d.primary_locale, sd.DictionaryLocale('eng', 'GB'))
+            self.assertIs(d.obj, objs['/eng-GB.dic'])
+
+    def test_dehyphenating_a_repeated_hyphen(self) -> None:
+        from calibre.ebooks.conversion.preprocess import Dehyphenator
+        from calibre.utils.logging import default_log
+
+        html = '<p>The flag of Poland is biało-</p>\n<p id="page_2">-czerwona and so is the shield.</p>'
+        ans = Dehyphenator(0, default_log)(html, 'html', 5)
+        self.assertEqual(ans, '<p>The flag of Poland is <a id="page_2"></a>biało-czerwona and so is the shield.</p>')
+        txt = 'The flag of Poland is biało-\n-czerwona and so is the shield.'
+        self.assertEqual(Dehyphenator(0, default_log)(txt, 'txt', 5), 'The flag of Poland is biało-czerwona and so is the shield.')
+        # A new paragraph that starts with a dash, a capital letter or a minus sign does not change
+        for txt in (
+            'The flag of Poland is biało-\n\n-czerwona and so is the shield.',
+            'He said that it was self-\n-Yes, it was.',
+            'The temperature was minus-\n-5 degrees.',
+        ):
+            self.assertEqual(Dehyphenator(0, default_log)(txt, 'txt', 5), txt)
+        html = '<p>The flag of Poland is biało‐</p>\n<p>‐czerwona and so is the shield.</p>'
+        self.assertIn('biało‐czerwona', Dehyphenator(0, default_log)(html, 'html', 5))
+
+        def dehyphenate(text: str, fmt: str) -> str:
+            return Dehyphenator(0, default_log)(text, fmt, 5)
+
+        # Both parts of a name are capitalized
+        self.assertEqual(dehyphenate('He lived in Bielsko-\n-Biała for years.', 'txt'), 'He lived in Bielsko-Biała for years.')
+        self.assertEqual(dehyphenate('<p>He lived in Bielsko-</p>\n<p>-Biała for years.</p>', 'html'), '<p>He lived in Bielsko-Biała for years.</p>')
+        # Empty paragraphs, as left by a page break, are crossed as for other split words
+        html = '<p>The flag of Poland is biało-</p>\n<p></p>\n<p>-czerwona and so is the shield.</p>'
+        self.assertEqual(dehyphenate(html, 'html'), '<p>The flag of Poland is biało-czerwona and so is the shield.</p>')
+        # The other formats
+        html = 'The flag of Poland is biało-<p>-czerwona and so is the shield.'
+        self.assertEqual(dehyphenate(html, 'pdf'), 'The flag of Poland is biało-czerwona and so is the shield.')
+        html = '<p>The flag of Poland is <i>biało-</i><i>-czerwona</i> and so is the shield.</p>'
+        self.assertEqual(dehyphenate(html, 'html_cleanup'), '<p>The flag of Poland is <i>biało-czerwona</i> and so is the shield.</p>')
+        self.assertEqual(dehyphenate('The flag is biało- -czerwona.', 'txt_cleanup'), 'The flag is biało-czerwona.')
+        # The items of a list that starts with hyphens are not joined to the line before
+        for text, fmt in (
+            ('Things to buy at the shop-\n-apples\n-pears', 'txt'),
+            ('<p>Things to buy at the shop-</p>\n<p>-apples</p>\n<p>-pears</p>', 'html'),
+        ):
+            self.assertEqual(dehyphenate(text, fmt), text)
+        # But a hyphenated word with three parts is
+        self.assertEqual(dehyphenate('The colours are biało-\n-czerwono-\n-zielone here.', 'txt'), 'The colours are biało-czerwono-\n-zielone here.')
 
     def test_restyled_heading(self) -> None:
         html = '<p>Text.</p>\n<p> </p>\n<h2 id="page_3" style="text-align:right">A heading</h2>\n<p> </p>\n<p>More text.</p>'
         ans = self.processor().detect_whitespace(html)
         self.assertIn('<h2 id="page_3" style="margin-top:1em;margin-bottom:1em;">A heading</h2>', ans)
+
+
+class TestShiftedPages(unittest.TestCase):
+    """
+    OCR programs can put the text of each page of a scanned book a little to
+    the left or right. Such pages are moved back to the margin of the other
+    pages of the same parity, while pages that only differ in layout stay.
+    """
+
+    WIDTH = 900
+
+    def root(self, pages: Sequence[Sequence[int | tuple[int, int]]]) -> _Element:
+        from calibre.utils.xml_parse import safe_xml_fromstring
+
+        parts = ['<pdf2xml>']
+        for num, lefts in enumerate(pages, start=1):
+            parts.append(f'<page number="{num}" top="0" left="0" height="1200" width="{self.WIDTH}">')
+            for i, line in enumerate(lefts):
+                left, width = line if isinstance(line, tuple) else (line, 400)
+                parts.append(f'<text top="{100 + i * 20}" left="{left}" width="{width}" height="14">line {i}</text>')
+            parts.append('</page>')
+        parts.append('</pdf2xml>')
+        return safe_xml_fromstring(''.join(parts).encode('utf-8'))
+
+    def lefts(self, root: _Element) -> list[list[float]]:
+        return [[float(t.get('left')) for t in page.xpath('descendant::text')] for page in root.xpath('//page')]
+
+    def scan_page(self, margin: int) -> list[int]:
+        # Two indented first lines give the page both a margin and an indent, as a page of a scanned book has
+        return [margin + 30] + [margin] * 7 + [margin + 30] + [margin] * 7
+
+    def test_moved_pages_of_a_scan(self) -> None:
+        margins = [100, 220, 112, 230, 95, 220, 100, 220]
+        root = self.root([self.scan_page(m) for m in margins])
+        align_page_margins(root)
+        for num, lefts in enumerate(self.lefts(root), start=1):
+            margin = 220 if num % 2 == 0 else 100
+            self.assertEqual(lefts, [float(x) for x in self.scan_page(margin)], f'page {num}')
+
+    def test_page_of_indented_text_stays(self) -> None:
+        # The letter is 20 to the right of the margin, a move that MAX_PAGE_SHIFT allows, but it has no indent
+        letter = [120] * 12
+        pages = [self.scan_page(m) for m in (100, 220, 100, 220)] + [letter] + [self.scan_page(m) for m in (220, 100, 220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[4], [float(x) for x in letter])
+
+    def test_swapped_recto_and_verso_stay(self) -> None:
+        # After a page removed from a scan, a page at the margin of the other side is in place, not moved
+        pages = [self.scan_page(m) for m in (100, 120, 100, 120, 100, 120, 120, 100, 120, 100)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root), [[float(x) for x in page] for page in pages])
+
+    def test_moved_page_near_the_margin_of_the_other_side(self) -> None:
+        # The two sides differ by 6 only, so a page that moved to the margin of the other side is still moved back
+        pages = [self.scan_page(m) for m in (100, 106, 100, 106, 106, 106, 100, 106)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[4], [float(x) for x in self.scan_page(100)])
+
+    def test_text_is_not_moved_off_the_page(self) -> None:
+        pages = [self.scan_page(m) for m in (100, 220, 112, 220, 100, 220, 100, 220)]
+        root = self.root(pages)
+        # Page 3 moves 12 to the left, so a note 8 from the left edge would leave the page
+        page = root.xpath('//page')[2]
+        note = page.makeelement('text', {'top': '600', 'left': '8', 'width': '50', 'height': '14'})
+        note.text = 'note'
+        page.append(note)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[2], [float(x) for x in pages[2]] + [8.0])
+
+    def test_one_line_at_the_indent_is_not_enough(self) -> None:
+        letter = [120] * 11 + [150]
+        pages = [self.scan_page(m) for m in (100, 220, 100, 220)] + [letter] + [self.scan_page(m) for m in (220, 100, 220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[4], [float(x) for x in letter])
+
+    def test_small_and_large_differences_stay(self) -> None:
+        # A difference of SAME_INDENT is the same left, and one of more than MAX_PAGE_SHIFT is another layout
+        pages = [self.scan_page(m) for m in (100, 220, 102, 220, 160, 220, 100, 220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root), [[float(x) for x in page] for page in pages])
+
+    def test_page_of_dialogue_stays(self) -> None:
+        # Most lines of this page start at the indent or to its right, so its leftmost left with enough lines is the indent
+        def page(margin: int) -> list[int]:
+            return [margin + 20] + [margin] * 7 + [margin + 20] + [margin] * 7
+
+        dialogue = [100] * 2 + ([120] + [140] * 3) * 5
+        pages = [page(100), page(220), dialogue, page(220), page(100), page(220), page(100), page(220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[2], [float(x) for x in dialogue])
+
+    def test_page_of_a_quote_stays(self) -> None:
+        # The quote has a margin and an indent of its own, but its lines end at the right edge of the book
+        quote = [(150, 350)] + [(120, 380)] * 7 + [(150, 350)] + [(120, 380)] * 7
+        pages = [self.scan_page(m) for m in (100, 220)] + [quote] + [self.scan_page(m) for m in (220, 100, 220, 100, 220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[2], [float(x) for x, _ in quote])
+
+    def test_text_past_the_right_edge_is_moved(self) -> None:
+        # Page() keeps text that starts on the page, so a line that ends past the right edge does not stop the move
+        pages = [self.scan_page(m) for m in (100, 220, 112, 220, 100, 220, 100, 220)]
+        root = self.root(pages)
+        page = root.xpath('//page')[2]
+        note = page.makeelement('text', {'top': '600', 'left': '600', 'width': '400', 'height': '14'})
+        note.text = 'note'
+        page.append(note)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[2], [float(x) for x in self.scan_page(100)] + [588.0])
+
+    def test_margin_of_a_side_is_its_lower_median(self) -> None:
+        # The upper median of the margins 100, 100, 112 and 115 is 112, the margin of a moved page
+        margins = [100, 220, 100, 220, 112, 220, 115, 220]
+        root = self.root([self.scan_page(m) for m in margins])
+        align_page_margins(root)
+        for num, lefts in enumerate(self.lefts(root), start=1):
+            margin = 220 if num % 2 == 0 else 100
+            self.assertEqual(lefts, [float(x) for x in self.scan_page(margin)], f'page {num}')
+
+    def test_side_with_few_pages_stays(self) -> None:
+        # Two pages on a side do not show the margin of the side
+        pages = [self.scan_page(m) for m in (100, 220, 112, 220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root), [[float(x) for x in page] for page in pages])
+
+    def test_moved_pages_are_reported(self) -> None:
+        root = self.root([self.scan_page(m) for m in (100, 220, 112, 230, 100, 220, 100, 220)])
+        self.assertEqual(align_page_margins(root), [(3, -12.0), (4, -10.0)])
+
+    def test_letter_indented_on_both_sides_stays(self) -> None:
+        # The letter has a margin and an indent of its own, but its lines end before the right edge of the book, where
+        # those of a moved page would end past it
+        letter = [(145, 340)] + [(115, 370)] * 7 + [(145, 340)] + [(115, 370)] * 7
+        pages = [self.scan_page(m) for m in (100, 220)] + [letter] + [self.scan_page(m) for m in (220, 100, 220, 100, 220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[2], [float(x) for x, _ in letter])
+
+    def test_verse_stays(self) -> None:
+        # Every other line of the poem is indented, but its lines end anywhere, so it has no right edge to show a move
+        verse = [(115 + (30 if i % 2 else 0), 200 + 37 * (i % 5)) for i in range(16)]
+        pages = [self.scan_page(m) for m in (100, 220)] + [verse] + [self.scan_page(m) for m in (220, 100, 220, 100, 220)]
+        root = self.root(pages)
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[2], [float(x) for x, _ in verse])
+
+    def test_image_of_the_whole_page_is_not_moved(self) -> None:
+        pages = [self.scan_page(m) for m in (100, 220, 112, 220, 100, 220, 100, 220)]
+        root = self.root(pages)
+        page = root.xpath('//page')[2]
+        page.append(page.makeelement('image', {'top': '0', 'left': '0', 'width': str(self.WIDTH), 'height': '1200', 'src': 'scan.png'}))
+        page.append(page.makeelement('image', {'top': '500', 'left': '300', 'width': '200', 'height': '100', 'src': 'figure.png'}))
+        align_page_margins(root)
+        self.assertEqual(self.lefts(root)[2], [float(x) for x in self.scan_page(100)])
+        self.assertEqual([float(i.get('left')) for i in page.xpath('descendant::image')], [0.0, 288.0])
 
 
 def find_tests() -> unittest.TestSuite:
@@ -1153,6 +1725,7 @@ def find_tests() -> unittest.TestSuite:
             TestLineAndParaSpace,
             TestImages,
             TestPageAnchorsSurviveHeuristics,
+            TestShiftedPages,
         )
     ])
 

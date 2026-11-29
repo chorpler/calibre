@@ -4,21 +4,26 @@
 import os
 import re
 import sys
+from bisect import bisect_left
 from html import escape
+from itertools import accumulate
 from operator import attrgetter
 from typing import IO, TYPE_CHECKING, NamedTuple, cast
 
 from lxml import etree
 
+from calibre.ebooks.conversion.preprocess import repeated_hyphen_joins
 from calibre.ebooks.pdf.bidi import fix_markup_line, has_rtl, is_predominantly_rtl, markup_to_text
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from optparse import Values
 
     from lxml.etree import _Element
 
     from calibre.ebooks.oeb.polish.toc import TOC
+    from calibre.spell import DictionaryLocale
+    from calibre.spell.dictionary import LoadedDictionary
     from calibre.utils.logging import Log
 
     type PageElement = Text | Image
@@ -38,6 +43,78 @@ LINE_SCAN_COUNT = 2  # Arbitrary
 RUNNING_HEAD_MAX_WORDS = 12
 RUNNING_HEAD_MIN_PAGES = 3
 RUNNING_HEAD_MIN_FRACTION = 0.1
+# A running head without a page number, such as the title of the book or
+# chapter, is the same on pages at most this many apart, so that the left and
+# right hand pages can have different running heads
+REPEATED_HEAD_MAX_DISTANCE = 2
+
+#### Hyphenation
+# Marks where a line ending with a hyphen is joined to the next, until it is
+# decided whether the hyphen splits a word or is part of it. This control
+# character is never in the text, as clean_ascii_chars() removes them all from
+# the output of pdftohtml, and, unlike some others, is not whitespace.
+HYPHEN_JOIN = '\x01'
+# Marks the join of a line that ends with a hyphen followed by spaces, as in
+# the text of OCR programs. The spaces are removed for the decision, and put
+# back if the hyphen is kept, as it is then a dash between words.
+HYPHEN_SPACE_JOIN = '\x03'
+HYPHEN_JOINS = '[' + HYPHEN_JOIN + HYPHEN_SPACE_JOIN + ']'
+# A line that ends with a hyphen after a letter, and one that starts with a
+# lowercase letter, can be the two parts of a word. Matches the whole word
+# before the hyphen.
+SPLIT_WORD_START = re.compile(r'\w*[^\W\d_][-\u2010\u00ad]$')
+# The start of a line that repeats the hyphen of a word wrapped at its hyphen, as in Polish
+REPEATED_HYPHEN = re.compile(r'^((?:<[^>]*>)*)[-\u2010](?=[^\W\d_])')
+# A hyphen after a letter at the end of a line, followed by spaces, as OCR
+# programs output, see HYPHEN_SPACE_JOIN
+HYPHEN_THEN_SPACE_AT_END = re.compile(r'[^\W\d_][-\u2010\u00ad]\s+$')
+# The spaces after the last hyphen of the raw HTML of such a line, mixed with
+# any markup, as in <i>kriau-</i> followed by a space
+SPACE_AFTER_HYPHEN_IN_MARKUP = re.compile(r'(?<=[-\u2010\u00ad])(?:<[^>]*>|\s)*\s(?:<[^>]*>|\s)*$')
+MARKUP_TAG = re.compile(r'<[^>]*>')
+# A soft hyphen is only a place where a word may be broken, so one at the end
+# of a line is always removed
+SOFT_HYPHEN = '\u00ad'
+# The two parts of a word split at a hyphen, and any markup in between
+SPLIT_WORD = re.compile(r'(\w+)([-\u2010\u00ad])((?:<[^>]*>)*)' + HYPHEN_JOINS + r'((?:<[^>]*>)*)(\w+)')
+WORD = re.compile(r'\w+(?:[-\u2010]\w+)*')
+# Every mark, with the parts of the word split there if they are words
+SPLIT_WORD_AT_JOIN = re.compile(r'(\w+)?([-\u2010\u00ad])?((?:<[^>]*>)*)' + HYPHEN_JOINS + r'((?:<[^>]*>)*)(\w+)?')
+# The hyphen before a mark, any markup in between, and the mark
+HYPHEN_AT_JOIN = re.compile(r'([-\u2010\u00ad]?)((?:<[^>]*>)*)(' + HYPHEN_JOINS + ')')
+# A spelling dictionary is used for words that are not found elsewhere in the
+# document, if it recognises at least this fraction of the most common words of
+# the document, as that means the document is in its language
+DICTIONARY_MIN_RECOGNIZED = 0.8
+# A word split over two lines that is in neither the document nor the
+# dictionary, such as a name, is joined if another form of it, with an ending
+# of at most this many letters more, is in the document, and the hyphenation
+# rules of its language allow a break there. The other form shares the stem of
+# the word, which is the word without this many letters, keeping at least one
+# letter after the split, and of at least this many letters, so that short
+# words are not taken for forms of longer ones.
+OTHER_FORM_ENDING = 3
+OTHER_FORM_MAX_EXTRA = 4
+OTHER_FORM_MIN_STEM = 5
+# The hyphenation library ignores the minimum number of letters before and
+# after a break in hyphenation rules, so these are used instead, as most rules
+# allow no break after the first letter or before the last two
+HYPHENATION_MIN_BEFORE = 2
+HYPHENATION_MIN_AFTER = 3
+#### Large initial letters
+# A large initial letter, or drop cap, is at least this many times the size
+# of the text after it, which it is joined to without a space if it starts the
+# first word, as in the "I" of "In", and with one if it is a word by itself, as
+# in "I am". The space between them is not a guide, as it is the same in both
+# cases, so the words of the document decide. Marks the join until then, and,
+# like HYPHEN_JOIN, is never in the text and is not whitespace.
+DROP_CAP_FACTOR = 2.0
+INITIAL_JOIN = '\x02'
+# The initial letter, any markup, and the rest of the first word
+INITIAL_WORD = re.compile(r'(\w+)((?:<[^>]*>)*)' + INITIAL_JOIN + r'((?:<[^>]*>)*)(\w+)')
+# Whole words, including those with apostrophes, such as Holmes’s
+WHOLE_WORD = re.compile(r"\w+(?:['\u2019]\w+)*")
+DICTIONARY_SAMPLE_WORDS = 500
 
 # Number of character widths that two strings have to be apart,
 # for them to be considered part of the same text fragment
@@ -126,6 +203,14 @@ COLUMN_MIN_SHARE = 0.15
 # A gutter has to be at least this many times the average height of the text
 # wide, so that ordinary word spacing is never mistaken for one
 COLUMN_MIN_GUTTER = 1.5
+# A narrower gutter, down to this many times the average height of the text,
+# and wider than this many average character widths, so that it is not a
+# space, counts too, if the text on one side of it lines up along it on at
+# least this fraction of the rows with text on both sides of it, as the text of
+# a column does
+COLUMN_MIN_NARROW_GUTTER = 0.6
+COLUMN_NARROW_GUTTER_CHARS = 1.5
+COLUMN_NARROW_GUTTER_ALIGNED = 0.6
 # A column of prose puts this many characters on each of its rows. The cells
 # of a table line up just as neatly but hold far less, and reading a table one
 # column at a time would destroy it, so pages like that are left alone.
@@ -185,6 +270,21 @@ COMMON_LEFT_MIN_COUNT = 10
 SAME_SPACE = 3.0
 SAME_INDENT = 2.0
 
+# The largest move of a page to the side, as a fraction of its width, to bring its margin to that of the other pages
+MAX_PAGE_SHIFT = 0.03
+# A left or right with at least this many lines, and this fraction of the lines of a page, is an edge of the text
+PAGE_EDGE_MIN_LINES = 3
+PAGE_EDGE_MIN_FRACTION = 0.15
+PAGE_EDGE_MIN_PAGE_LINES = 5
+# One stray line at a left does not show the margin or the indent of a page, but this many lines do
+PAGE_LEFT_MIN_LINES = 2
+# Each side needs this many pages with a margin, because with fewer pages a moved page can set the margin of the side
+PAGE_MIN_PAGES_PER_SIDE = 4
+# The paragraph indent of a page is at most this fraction of its width to the right of its margin
+PAGE_INDENT_MAX_FRACTION = 0.1
+# The margins of the two sides must differ by more than this to tell swapped sides from a moved page
+SWAPPED_SIDES_MIN_DIFFERENCE = 4 * SAME_INDENT
+
 
 def float_attrs(elem: _Element, *names: str) -> map[float]:
     "The values of the specified attributes, which pdftohtml always outputs, as floats"
@@ -207,6 +307,38 @@ def adjacent_quotes(first_string: str, second_string: str) -> bool:
         first_char = fchar.group(1)  # First non-space char
 
     return bool((last_char == '"' and first_char == '"') or (last_char == '’' and first_char == '‘') or (last_char == '”' and first_char == '“'))
+
+
+def resolve_hyphen_joins(text: str, keep: Sequence[bool]) -> str:
+    # Remove each HYPHEN_JOIN or HYPHEN_SPACE_JOIN mark in text, and the
+    # hyphen before it unless the next of keep is True. Hyphens are kept for
+    # marks beyond keep. A kept hyphen gets back the space that followed it.
+    decisions = iter(keep)
+
+    def sub(m: re.Match[str]) -> str:
+        if not next(decisions, True):
+            return m.group(2)
+        return m.group(1) + m.group(2) + (' ' if m.group(3) == HYPHEN_SPACE_JOIN else '')
+
+    return HYPHEN_AT_JOIN.sub(sub, text)
+
+
+def find_all(text: str, sub: str) -> Iterator[int]:
+    # The positions of all occurrences of sub in text
+    i = text.find(sub)
+    while i > -1:
+        yield i
+        i = text.find(sub, i + len(sub))
+
+
+def replace_in_order(text: str, sub: str, replacements: Sequence[str]) -> str:
+    # Replace each occurrence of sub in text with the next of replacements
+    parts = text.split(sub)
+    ans = [parts[0]]
+    for part, replacement in zip(parts[1:], replacements):
+        ans.append(replacement)
+        ans.append(part)
+    return ''.join(ans)
 
 
 class SpacingBand(NamedTuple):
@@ -444,27 +576,55 @@ class Text(Element):
     def set_av_char_width(self) -> None:
         self.average_character_width = max(0.1, self.width / max(1, len(self.text_as_string)))  # Ensure never zero
 
-    def coalesce(self, other: Text, page_number: int, left_margin: float, right_margin: float, same_line: bool = False) -> None:
+    def coalesce(
+        self,
+        other: Text,
+        page_number: int,
+        left_margin: float,
+        right_margin: float,
+        same_line: bool = False,
+        next_column: bool = False,
+        in_column: bool = False,
+    ) -> None:
         if self.opts.verbose > 2:
             self.log.debug(f'Coalescing {self.text_as_string!r} with {other.text_as_string!r} on page {page_number}')
         if same_line and self.hanging_left is None and LIST_LABEL.fullmatch(self.text_as_string) is not None:
             self.hanging_left = other.left
+        # The other text starts further left than this one ends, so is on
+        # the next line, or it is at the top of the next column
+        next_line = other.left < self.right or next_column
+        # Parts of a line that are joined as one line, as next to a large
+        # initial letter, but are on the next line, start back to the left
+        # and end no further right, unlike overlapping parts of a line
+        wraps = other.left < self.right and other.right <= self.right + SAME_INDENT
+        # This is a large initial letter, followed by the rest of its line
+        initial = (
+            same_line
+            and not next_line
+            and 0 < len(self.text_as_string.strip()) <= 2
+            and self.text_as_string[-1:].isalpha()
+            and other.text_as_string[:1].isalpha()
+            and 0 < other.font_size
+            and self.font_size >= DROP_CAP_FACTOR * other.font_size
+        )
         # Need to work out how to decide this
         # For elements of the same line, is there a space between?
         has_float = ''
         # Spaces are narrow, so a_c_w/3
         # Or assume any gap = a space?
-        if (self.top <= other.top and self.bottom >= other.bottom) and abs(other.left - self.right) < 2.0:
+        if not next_column and (self.top <= other.top and self.bottom >= other.bottom) and abs(other.left - self.right) < 2.0:
             # and abs(other.left - self.right) < self.average_character_width / 3.0:
             has_gap = 0
-        elif other.left < self.right:
+        elif next_line:
             has_gap = 1  # Coalescing different lines. 1 space
         else:  # Multiple texts on same line
             has_gap = round(0.5 + abs(other.left - self.right) / self.average_character_width)
+        if initial:
+            has_gap = 0  # Decided later, see INITIAL_JOIN
 
         # Allow for super or subscript.  These probably have lower heights
         # In this case, don't use their top/bottom
-        if other.left >= self.right:
+        if not next_line:
             # Same line
             self.line_count += other.line_count - 1
             if self.top > other.top:
@@ -526,11 +686,17 @@ class Text(Element):
         self.font_size_em = max(self.font_size_em, other.font_size_em)
         self.monospace = self.monospace and other.monospace
         self.font = other.font
+        # The text of OCR programs can have spaces after the hyphen at the end
+        # of a line, see HYPHEN_SPACE_JOIN
+        spaced_hyphen = (not same_line or wraps) and other.text_as_string[:1].islower() and HYPHEN_THEN_SPACE_AT_END.search(self.text_as_string) is not None
+        if spaced_hyphen:
+            self.text_as_string = self.text_as_string.rstrip()
+            self.raw = SPACE_AFTER_HYPHEN_IN_MARKUP.sub(lambda m: ''.join(MARKUP_TAG.findall(m.group())), self.raw)
         if has_gap > 0:
             if has_gap < 3:  # Small number of spaces = 1 space
                 if not (
                     self.text_as_string.endswith(' ')
-                    or self.text_as_string.endswith('-')
+                    or self.text_as_string.endswith(('-', '\u2010', SOFT_HYPHEN))
                     or other.text_as_string.startswith(' ')
                     or other.text_as_string.startswith('-')
                 ):
@@ -543,8 +709,12 @@ class Text(Element):
             # sentence or a label followed by words rather than numbers, as
             # justification often widens the space after a sentence enough
             # for it to be a separate fragment.
+            # Nor in a column of a page split into columns, as justifying its
+            # narrow lines leaves wide spaces, and the last column reaches the
+            # right margin of the page.
             elif (
-                '   ' not in self.text_as_string
+                not in_column
+                and '   ' not in self.text_as_string
                 and other.right > right_margin - right_margin * RIGHT_FLOAT_FACTOR
                 and not (has_gap <= SENTENCE_GAP and SENTENCE_END.search(self.text_as_string) is not None and NUMBERING.fullmatch(other.text_as_string) is None)
             ):
@@ -571,6 +741,32 @@ class Text(Element):
                 # self.final_width += self.average_character_width
                 has_gap -= 1
 
+        # A word split over two lines at a hyphen, or a hyphenated word
+        # wrapped at its hyphen, is decided once all the text is known. Lines
+        # next to a large initial letter are joined as parts of its line, but
+        # each starts back at the left.
+        line_end = SPLIT_WORD_START.search(self.text_as_string) if not same_line or wraps else None
+        if (
+            line_end is not None
+            and (repeated := REPEATED_HYPHEN.match(other.text_as_string)) is not None
+            and repeated_hyphen_joins(line_end.group(), other.text_as_string[repeated.end() :])
+        ):
+            # A hyphenated word wrapped at its hyphen, with the hyphen repeated
+            # on the next line, keeps one hyphen. Otherwise, such as before
+            # dialogue, the dash stays.
+            raw, n = REPEATED_HYPHEN.subn(r'\1', other.raw, count=1)
+            if n:
+                other.raw = raw
+                other.text_as_string = repeated.group(1) + other.text_as_string[repeated.end() :]
+                line_end = None
+        split_word = line_end is not None and other.text_as_string[:1].islower()
+        hyphen_join = HYPHEN_SPACE_JOIN if spaced_hyphen else HYPHEN_JOIN
+        if split_word:
+            self.text_as_string += hyphen_join
+        elif spaced_hyphen:
+            self.text_as_string += ' '
+        elif initial:
+            self.text_as_string += INITIAL_JOIN
         self.text_as_string += other.text_as_string
         # self.width += other.width
 
@@ -611,6 +807,12 @@ class Text(Element):
 
         if has_float:
             self.raw += has_float
+        if split_word:
+            self.raw += hyphen_join
+        elif spaced_hyphen:
+            self.raw += ' '
+        elif initial:
+            self.raw += INITIAL_JOIN
         self.raw += other.raw
         if has_float:
             self.raw += '</span>'
@@ -1097,6 +1299,9 @@ class Page:
         self.column_count = self.find_columns()
         if self.column_count > 1:
             self.texts.sort(key=attrgetter('column'))
+        # How far each column is to the right of the leftmost one, set once
+        # headers and footers have been removed
+        self.column_offsets: dict[int, float] = {}
 
     def rows(self) -> list[list[Text]]:
         # The texts of the page grouped into rows, two texts being in the same
@@ -1161,6 +1366,11 @@ class Page:
         # width heading would hide the gutter of a short page.
         max_crossings = max(1, int(COLUMN_CROSS_FACTOR * len(rows)))
         min_width = max(1, int(COLUMN_MIN_GUTTER * self.average_text_height))
+        # Narrower gutters, as typeset by LaTeX for instance, need the text on
+        # one side of them to line up as well, and to be wider than a space
+        chars = sum(len(t.text_as_string) for t in self.texts)
+        char_width = sum(t.width for t in self.texts) / max(1, chars)
+        min_narrow_width = max(1, int(COLUMN_MIN_NARROW_GUTTER * self.average_text_height), int(COLUMN_NARROW_GUTTER_CHARS * char_width) + 1)
         ans: list[tuple[int, int]] = []
         start: int | None = None
         crossing = 0
@@ -1173,10 +1383,31 @@ class Page:
                 # A run reaching either edge of the text is a margin rather
                 # than a gutter, and a run that reaches the right hand edge
                 # never gets here as it is not followed by any text
-                if start > 0 and i - start >= min_width:
+                if start > 0 and (i - start >= min_width or (i - start >= min_narrow_width and self.lines_up_at_gutter(rows, left + start, left + i))):
                     ans.append((left + start, left + i))
                 start = None
         return ans
+
+    def lines_up_at_gutter(self, rows: list[list[Text]], gutter_left: float, gutter_right: float) -> bool:
+        # Whether the text on one side of a strip of the page lines up along
+        # it, as the text of a column does: its lines start at the left of the
+        # column, and, if justified or right to left, end at its right. The
+        # gaps between words of a page of prose, even ones that happen to line
+        # up from one row to the next, are not followed by text that does.
+        starts = ends = count = 0
+        for row in rows:
+            before = [t.right for t in row if t.right <= gutter_left + SAME_INDENT]
+            after = [t.left for t in row if t.left >= gutter_right - SAME_INDENT]
+            if not before or not after:
+                continue
+            count += 1
+            if abs(min(after) - gutter_right) <= SAME_INDENT:
+                starts += 1
+            if abs(max(before) - gutter_left) <= SAME_INDENT:
+                ends += 1
+        if count < COLUMN_MIN_ROWS:
+            return False
+        return max(starts, ends) >= COLUMN_NARROW_GUTTER_ALIGNED * count
 
     def find_columns(self) -> int:
         # Split the page into columns at its gutters and record where in the
@@ -1190,17 +1421,47 @@ class Page:
             return 1
         boundaries = [(a + b) / 2.0 for a, b in gutters]
 
-        def column_of(t: Text) -> int:
+        def column_of_extent(left: float, right: float) -> int:
             # -1 for an element that spans a gutter rather than sitting in a
             # column, so that it is read before the columns it spans
             for b in boundaries:
-                if t.left < b < t.right:
+                if left < b < right:
                     return -1
-            centre = (t.left + t.right) / 2.0
+            centre = (left + right) / 2.0
             for i, b in enumerate(boundaries):
                 if centre < b:
                     return i
             return len(boundaries)
+
+        # The fragments of a row that are no further apart than the space
+        # between words, and much closer together than the width of a gutter,
+        # are parts of the same text, such as the words of a heading in small
+        # capitals, which pdftohtml splits at each change of size. They are in
+        # a column, or span the gutters, together, so that they can be joined
+        # into a line. The lines of two columns that both reach into a narrow
+        # gutter are further apart than a space.
+        rows = self.rows()
+        chars = sum(len(t.text_as_string) for t in self.texts)
+        char_width = sum(t.width for t in self.texts) / max(1, chars)
+        max_gap = min(min(b - a for a, b in gutters) / 2.0, char_width)
+        column_of_text: dict[int, int] = {}
+        for row in rows:
+            group: list[Text] = []
+            group_right = 0.0
+            for t in sorted(row, key=attrgetter('left')) + [None]:
+                if t is not None and group and t.left - group_right < max_gap:
+                    group.append(t)
+                    group_right = max(group_right, t.right)
+                    continue
+                if group:
+                    idx = column_of_extent(min(g.left for g in group), group_right)
+                    for g in group:
+                        column_of_text[id(g)] = idx
+                if t is not None:
+                    group, group_right = [t], t.right
+
+        def column_of(t: Text) -> int:
+            return column_of_text[id(t)]
 
         columns: list[list[Text]] = [[] for _ in range(len(boundaries) + 1)]
         for t in self.texts:
@@ -1216,11 +1477,11 @@ class Page:
         # Count the rows of each column separately, a column of prose has to
         # have both enough of them and enough text on each of them
         row_counts = [0] * len(columns)
-        for row in self.rows():
+        for row in rows:
             for i in {column_of(t) for t in row} - {-1}:
                 row_counts[i] += 1
-        for size, rows in zip(sizes, row_counts):
-            if rows < COLUMN_MIN_ROWS or size < COLUMN_MIN_CHARS_PER_ROW * rows:
+        for size, row_count in zip(sizes, row_counts):
+            if row_count < COLUMN_MIN_ROWS or size < COLUMN_MIN_CHARS_PER_ROW * row_count:
                 return 1
         from calibre.ebooks.pdf.bidi import is_predominantly_rtl
 
@@ -1228,20 +1489,129 @@ class Page:
         rtl = is_predominantly_rtl(''.join(t.text_as_string for t in self.texts))
         last = len(boundaries)
         band = 0
-        for t in sorted(self.texts, key=attrgetter('top')):
-            idx = column_of(t)
-            if idx < 0:
-                # A spanning element ends the band above it and leads the next
+        for row in rows:
+            # A row with a spanning element ends the band above it and leads
+            # the next. All of the row is in the next band, as the parts of a
+            # line in a column can have different tops, such as words in
+            # small capitals, and must not be split between bands.
+            if any(column_of(t) < 0 for t in row):
                 band += 1
-                t.column = (band, -1)
-            else:
-                t.column = (band, last - idx if rtl else idx)
+            for t in row:
+                idx = column_of(t)
+                t.column = (band, -1) if idx < 0 else (band, last - idx if rtl else idx)
         return len(columns)
 
     @property
     def is_empty(self) -> bool:
         # There is nothing in this Page
         return len(self.texts) == 0 and len(self.imgs) == 0
+
+    def unwrap_width(self, t: Text) -> float:
+        # The width that a line has to be wider than to be joined to the next
+        # line. On a page split into columns it is a share of the width of a
+        # column rather than the page, otherwise no line in a column is long
+        # enough to be joined, and every line becomes a paragraph.
+        width = self.width
+        if self.column_count > 1 and t.column[1] >= 0:
+            width /= self.column_count
+        return width * self.opts.unwrap_factor
+
+    def merge_columns(self, stats: DocStats) -> None:
+        """
+        Join a paragraph that ends at the bottom of a column to the one at the
+        top of the next column, if that is its continuation: it starts at the
+        left of its column, rather than at the indent of paragraphs, and the
+        last line of the first fills its column, or stops part way through a
+        sentence, as the paragraphs continued on the next page are found by
+        PDFDocument.merge_pages(). Headings, centered text and the like are
+        never joined.
+        """
+        if self.column_count < 2 or len(self.texts) < 2:
+            return
+        # The extent of each column, and the top and bottom of the columns of
+        # each band
+        rights: dict[tuple[int, int], float] = {}
+        tops: dict[int, float] = {}
+        bottoms: dict[int, float] = {}
+        for t in self.texts:
+            band, idx = t.column
+            if idx >= 0:
+                rights[t.column] = max(rights.get(t.column, 0), t.right)
+                tops[band] = min(tops.get(band, t.top), t.top)
+                bottoms[band] = max(bottoms.get(band, t.bottom), t.bottom)
+        line_space = max(stats.line_space, self.average_text_height)
+        left_min = self.stats_left_min
+        i = 1
+        # The column of the last line of the previous text, which changes
+        # when it is joined to the next column
+        last_column = self.texts[0].column
+        while i < len(self.texts):
+            first, second = self.texts[i - 1], self.texts[i]
+            band, idx = second.column
+            if (
+                idx >= 0
+                and last_column[0] == band
+                and 0 <= last_column[1] < idx
+                and first.tag == 'p'
+                and second.tag == 'p'
+                and first.align == 'L'
+                and second.align == 'L'
+                and second.indented == 0
+                and second.margin_left == 0
+                and second.blank_line_before == 0
+                and abs(second.left - left_min - self.column_offset(second)) <= max(SAME_INDENT, second.average_character_width)
+                and first.bottom >= bottoms[band] - line_space
+                and second.top <= tops[band] + line_space
+                and abs(first.font_size - second.font_size) < 0.5
+                and 'href=' not in second.raw
+                and '"float:right"' not in first.raw
+                and not adjacent_quotes(first.text_as_string, second.text_as_string)
+                and self.continues_in(first, second, rights[last_column])
+            ):
+                first.coalesce(second, self.number, self.left_margin, self.right_margin, next_column=True)
+                last_column = second.column
+                del self.texts[i]
+                continue
+            last_column = second.column
+            i += 1
+
+    def continues_in(self, first: Text, second: Text, column_right: float) -> bool:
+        # Whether the paragraph first is continued by second, as its last line
+        # is full, not leaving room for the first word of second, or it stops
+        # part way through a sentence
+        if re.match(r'.*[a-z,-]\s*$', first.text_as_string) is not None or re.match(r'^\s*[a-z,-]', second.text_as_string) is not None:
+            return True
+        word = re.match(r'^\s*(\S+)', second.text_as_string)
+        if word is None:
+            return False
+        return column_right - first.last_right <= len(word.group(1)) * second.average_character_width
+
+    def find_column_offsets(self) -> None:
+        # On a page split into columns, how far the left margin of each column
+        # is to the right of that of the leftmost one. Subtracting it from the
+        # left of a line puts all the columns at the same left, so that the
+        # left margin and paragraph indent of the document are found, and
+        # used, the same way as for a page with a single column. The left
+        # margin of a column is its most common left, as that is where most of
+        # the lines of a paragraph start.
+        self.column_offsets = {}
+        if self.column_count < 2:
+            return
+        lefts: dict[int, dict[float, int]] = {}
+        for t in self.texts:
+            idx = t.column[1]
+            if idx >= 0:
+                counts = lefts.setdefault(idx, {})
+                left = round(t.left)
+                counts[left] = counts.get(left, 0) + 1
+        if not lefts:
+            return
+        margins = {idx: max(counts, key=lambda l, c=counts: (c[l], -l)) for idx, counts in lefts.items()}
+        base = min(margins.values())
+        self.column_offsets = {idx: margin - base for idx, margin in margins.items()}
+
+    def column_offset(self, t: Text) -> float:
+        return self.column_offsets.get(t.column[1], 0) if t.column[1] >= 0 else 0
 
     def find_match(self, frag: Text) -> Text | None:
         # We have not yet worked out the stats, specifically line_spacing
@@ -1300,7 +1670,9 @@ class Page:
                             and frag.text_as_string[-1] == match.text_as_string[0]
                         ):
                             break  # Overlapping same character, so ignore it
-                    frag.coalesce(match, self.number, self.left_margin, self.right_margin, same_line=True)
+                    frag.coalesce(
+                        match, self.number, self.left_margin, self.right_margin, same_line=True, in_column=self.column_count > 1 and frag.column[1] >= 0
+                    )
                     break  # Leave tind
                 tind += 1
             if match is not None:
@@ -1323,22 +1695,36 @@ class Page:
 
         m = len(self.texts)
         column_widths: dict[tuple[int, int], float] = {}
+        # On a page split into columns, the margins of text in a column are
+        # those of the column, as if it were the text of the whole page: its
+        # left is shifted to that of the leftmost column, and the space to the
+        # right of the column is that to the right of the text of the page
+        column_rights: dict[int, float] = {}
         for t in self.texts:
             column_widths[t.column] = max(column_widths.get(t.column, 0), t.right - t.left)
+            if self.column_offsets and t.column[1] >= 0:
+                column_rights[t.column[1]] = max(column_rights.get(t.column[1], 0), t.right)
+
+        def right_margin(t: Text, right: float) -> float:
+            if t.column[1] in column_rights and t.column[1] >= 0:
+                return self.width - self.stats_right + column_rights[t.column[1]] - right
+            return self.width - right
+
         for i in range(m):
             t = self.texts[i]
-            lmargin = t.last_left  # Allow for lines joined into a para
+            shift = self.column_offset(t) if column_rights else 0
+            lmargin = t.last_left - shift  # Allow for lines joined into a para
             multiline = t.line_count > 1
             if multiline:
-                rmargin = self.width - t.last_right  # Right of a coalesced paragraph
+                rmargin = right_margin(t, t.last_right)  # Right of a coalesced paragraph
             else:
-                rmargin = self.width - t.right  # Right of a coalesced line
+                rmargin = right_margin(t, t.right)  # Right of a coalesced line
             # Do we have a sequence of indented lines?
             xmargin = ymargin = -1
             if i > 0:
-                xmargin = self.texts[i - 1].last_left
+                xmargin = self.texts[i - 1].last_left - (self.column_offset(self.texts[i - 1]) if column_rights else 0)
             if i < m - 1:
-                ymargin = self.texts[i + 1].last_left
+                ymargin = self.texts[i + 1].last_left - (self.column_offset(self.texts[i + 1]) if column_rights else 0)
 
             # Don't want to set headings on a Contents page
             # NB Doesn't work where Contents goes to another page
@@ -1358,7 +1744,7 @@ class Page:
                 and lmargin <= rmargin + rmargin * CENTER_FACTOR
                 # All the lines of a centered paragraph are centered, not just
                 # its last one, which can end anywhere
-                and (not multiline or abs(t.left - (self.width - t.right)) <= (self.width - t.right) * CENTER_FACTOR)
+                and (not multiline or abs(t.left - shift - right_margin(t, t.right)) <= right_margin(t, t.right) * CENTER_FACTOR)
                 and '"float:right"' not in t.raw
             ):
                 # and t.left + t.width + t.left >= self.width + l_offset - t.average_character_width \
@@ -1440,6 +1826,15 @@ class Page:
         left_max = self.stats_left_max
         indent_min = self.stats_indent_min
         indent_max = self.stats_indent_max
+        # On a page split into columns, the left and right of the text of each
+        # column, for the lines in it
+        column_extents: dict[int, tuple[float, float]] = {}
+        if self.column_offsets:
+            for t in self.texts:
+                idx = t.column[1]
+                if idx >= 0:
+                    l, r = column_extents.get(idx, (t.left, t.right))
+                    column_extents[idx] = min(l, t.left), max(r, t.right)
 
         def wrapped_large_text(self: Page, first_text: Text, second_text: Text, stats: DocStats) -> bool:
             # Text in a larger font than the body, such as a heading, wrapped
@@ -1476,6 +1871,9 @@ class Page:
             # The width of the text of the document, not just this page, which
             # can have only a few lines, such as a title page
             width = max(self.textwidth, self.stats_right - self.stats_left_min)
+            if first_text.column[1] in column_extents:
+                l, r = column_extents[first_text.column[1]]
+                width = r - l
             spare = width - (first_text.last_right - first_text.last_left)
             return (len(first_word.group(1)) + 1) * second_text.average_character_width > spare
 
@@ -1490,7 +1888,10 @@ class Page:
             same_left = bool(first_text.last_left - SAME_INDENT <= second_text.left <= first_text.last_left + SAME_INDENT)
             # Lines of a block of justified text reach the right of the text of
             # the document, unlike the last line of a paragraph
-            full = first_text.last_right >= self.stats_right - first_text.average_character_width
+            right = column_extents[first_text.column[1]][1] if first_text.column[1] in column_extents else self.stats_right
+            full = first_text.last_right >= right - first_text.average_character_width
+            # The margins of the column the lines are in
+            shift = self.column_offset(second_text)
             # The continuation of a list item, unless its text starts at the
             # indent of paragraphs, and it ends a sentence, when the next line
             # can be the first line of a paragraph
@@ -1498,7 +1899,7 @@ class Page:
                 first_text.hanging_left is not None
                 and abs(second_text.left - first_text.hanging_left) <= SAME_INDENT
                 and not (
-                    indent_min - SAME_INDENT <= first_text.hanging_left <= indent_max + SAME_INDENT
+                    indent_min + shift - SAME_INDENT <= first_text.hanging_left <= indent_max + shift + SAME_INDENT
                     and SENTENCE_END.search(first_text.text_as_string) is not None
                 )
             )
@@ -1507,10 +1908,10 @@ class Page:
             if (
                 (
                     (
-                        second_text.left < left_min + second_text.average_character_width
+                        second_text.left < left_min + shift + second_text.average_character_width
                         and (same_left or (second_text.left < first_text.last_left and (first_text.indented > 0 or '"float:left"' in first_text.raw)))
                     )
-                    or (same_left and first_text.indented == 0 and second_text.left >= indent_min)
+                    or (same_left and first_text.indented == 0 and second_text.left >= indent_min + shift)
                     or continues_item
                     or (same_left and first_text.indented == second_text.indented and second_text.indented > 1)
                     # A block of text at the indent of paragraphs, rather than
@@ -1526,7 +1927,7 @@ class Page:
                 and '"float:right"' not in first_text.raw
                 and CONTENTS_ENTRY.search(first_text.text_as_string) is None
                 and first_text.bottom + stats.line_space + (stats.line_space * LINE_FACTOR) >= second_text.bottom
-                and first_text.final_width > self.width * self.opts.unwrap_factor
+                and first_text.final_width > self.unwrap_width(first_text)
                 and not adjacent_quotes(first_text.text_as_string, second_text.text_as_string)
             ):
                 # This has checked for single quotes (9...6), double quotes (99...66), and "..."
@@ -1559,13 +1960,14 @@ class Page:
                 # Check for start of a paragraph being indented
                 # Ought to have some way of setting a standard indent
                 elif frag.tag == 'p':
-                    if frag.indented == 0 and frag.align != 'C' and frag.left > left_max + frag.average_character_width:
+                    shift = self.column_offset(frag)
+                    if frag.indented == 0 and frag.align != 'C' and frag.left > left_max + shift + frag.average_character_width:
                         # Is it approx self.stats_indent?
-                        if indent_min <= frag.left <= indent_max:
+                        if indent_min + shift <= frag.left <= indent_max + shift:
                             frag.indented = 1  # 1em
                         else:  # Assume left margin of approx = number of chars
                             # Should check for values approx the same, as with indents
-                            frag.margin_left = round(((frag.left - left_min) / self.stats_margin_px) + 0.5)
+                            frag.margin_left = round(((frag.left - left_min - shift) / self.stats_margin_px) + 0.5)
                     if last_frag is not None and stats.para_space > 0 and frag.bottom - last_frag.bottom > stats.para_space * SECTION_FACTOR:
                         # and frag.top - last_frag.bottom > frag.height + stats.line_space + (stats.line_space*LINE_FACTOR):
                         frag.blank_line_before = 1
@@ -1656,6 +2058,18 @@ class Page:
         text_left = min((t.left for t in self.texts), default=0)
         text_right = max((t.right for t in self.texts), default=0)
         full_right = text_left + FIRST_LINE_MIN_WIDTH_FRACTION * (text_right - text_left)
+        # On a page split into columns, lefts are recorded as if all the
+        # columns were at the left of the leftmost one, and a line is full if
+        # it fills its column
+        self.find_column_offsets()
+        column_full_right: dict[int, float] = {}
+        if self.column_offsets:
+            extents: dict[int, tuple[float, float]] = {}
+            for t in self.texts:
+                idx = t.column[1]
+                l, r = extents.get(idx, (t.left, t.right))
+                extents[idx] = min(l, t.left), max(r, t.right)
+            column_full_right = {idx: l + FIRST_LINE_MIN_WIDTH_FRACTION * (r - l) for idx, (l, r) in extents.items()}
         # last_bottom = 0
         first = True
         for i, text in enumerate(self.texts):
@@ -1688,13 +2102,15 @@ class Page:
 
             max_right = max(max_right, text.right)
 
+            offset = self.column_offset(text)
+            left -= offset
             indents[left] = indents.get(left, 0) + 1
             # Full lines followed by a line further left, as the first line of
             # an indented paragraph is, with the left of the line after them
-            if i + 1 < len(self.texts) and right >= full_right:
+            if i + 1 < len(self.texts) and right >= column_full_right.get(text.column[1], full_right):
                 following = self.texts[i + 1]
-                following_left = round(following.left)
-                if following_left < left - SAME_INDENT and 0 < following.top - top <= 2 * max(text.height, 1):
+                following_left = round(following.left) - offset
+                if following_left < left - SAME_INDENT and 0 < following.top - top <= 2 * max(text.height, 1) and following.column == text.column:
                     first_line_indents[(left, following_left)] = first_line_indents.get((left, following_left), 0) + 1
 
         if max_bot > 0:
@@ -1860,6 +2276,9 @@ class Page:
 
         self.check_centered(stats)
 
+        # Join paragraphs that continue from one column to the next
+        self.merge_columns(stats)
+
         # self.elements = list(self.texts)
         # for img in page.xpath('descendant::img'):
         #     self.elements.append(Image(img, self.opts, self.log, idc))
@@ -1943,12 +2362,121 @@ class Page:
         return ans
 
 
+def page_edge(counts: dict[float, int], from_left: bool) -> float | None:
+    # The outermost position with enough lines is the edge, because on a page of dialogue the most common left is the indent
+    total = sum(counts.values())
+    # A page with a few lines, such as a title page, tells nothing about its edges
+    if total < PAGE_EDGE_MIN_PAGE_LINES:
+        return None
+    enough = max(PAGE_EDGE_MIN_LINES, PAGE_EDGE_MIN_FRACTION * total)
+    for k in sorted(counts, reverse=not from_left):
+        near = [x for x in counts if abs(x - k) <= SAME_INDENT]
+        if sum(counts[x] for x in near) >= enough:
+            return max(near, key=lambda x: (counts[x], -x if from_left else x))
+    return None
+
+
+def page_edges(page: _Element) -> tuple[float | None, float | None, dict[float, int]]:
+    lefts: dict[float, int] = {}
+    rights: dict[float, int] = {}
+    for t in page.xpath('descendant::text'):
+        # Page() drops text of only spaces, so spaces tell nothing about the edges
+        if not ''.join(t.itertext()).strip():
+            continue
+        left = float(t.get('left', 0))
+        k = round(left)
+        lefts[k] = lefts.get(k, 0) + 1
+        k = round(left + float(t.get('width', 0)))
+        rights[k] = rights.get(k, 0) + 1
+    return page_edge(lefts, True), page_edge(rights, False), lefts
+
+
+def lower_median(values: list[float]) -> float:
+    # With an even number of pages, the upper median can be the margin of a moved page
+    return sorted(values)[(len(values) - 1) // 2]
+
+
+def align_page_margins(root: _Element) -> list[tuple[int, float]]:
+    # OCR programs move the text of each scanned page a little to the side, so no page fits the margin and indent of the book.
+    # Returns the number of each page that was moved and how far.
+    moved: list[tuple[int, float]] = []
+    edges: dict[_Element, tuple[float, float | None, dict[float, int]]] = {}
+    for page in root.xpath('//page'):
+        margin, right, lefts = page_edges(page)
+        if margin is not None:
+            edges[page] = margin, right, lefts
+    margins: dict[int, float] = {}
+    rights: dict[int, float] = {}
+    gaps: dict[int, float] = {}
+    for parity in (0, 1):
+        pages = {page: v for page, v in edges.items() if int(page.get('number', 0)) % 2 == parity}
+        if len(pages) < PAGE_MIN_PAGES_PER_SIDE:
+            continue
+        margins[parity] = lower_median([margin for margin, _, _ in pages.values()])
+        page_rights = [right for _, right, _ in pages.values() if right is not None]
+        if page_rights:
+            rights[parity] = lower_median(page_rights)
+        # The paragraph indent is the nearest left to the right of the margin of each page, and the median of those of all pages
+        page_gaps = []
+        for page, (margin, _, lefts) in pages.items():
+            (width,) = float_attrs(page, 'width')
+            right_of_margin = [k - margin for k in sorted(lefts) if SAME_INDENT < k - margin <= PAGE_INDENT_MAX_FRACTION * width]
+            if right_of_margin:
+                page_gaps.append(right_of_margin[0])
+        if page_gaps:
+            gaps[parity] = lower_median(page_gaps)
+    for page, (margin, right, lefts) in edges.items():
+        parity = int(page.get('number', 0)) % 2
+        if parity not in gaps:
+            continue
+        shift = margins[parity] - margin
+        page_left, width = float_attrs(page, 'left', 'width')
+        if abs(shift) <= SAME_INDENT or abs(shift) > MAX_PAGE_SHIFT * width:
+            continue
+        # A page inserted into or removed from a scan swaps recto and verso, so a page at the margin of the other side stays
+        other = margins.get(1 - parity)
+        if other is not None and abs(margins[parity] - other) > SWAPPED_SIDES_MIN_DIFFERENCE and abs(margin - other) <= SAME_INDENT:
+            continue
+        # A page of dialogue has few lines at the margin of the book, but these lines show that the page stays in place
+        if sum(c for k, c in lefts.items() if abs(k - margins[parity]) <= SAME_INDENT) >= PAGE_LEFT_MIN_LINES:
+            continue
+        # A moved page moves its right edge as far as its left, but a block indented on the left, such as a quote, a letter
+        # or verse, keeps the right edge of the book, is indented on the right too or has no clear right edge
+        if right is None or parity not in rights or abs(right + shift - rights[parity]) > SAME_INDENT:
+            continue
+        # A moved scan page has its own margin and indent, but a page of only indented text, such as a letter, has not
+        if sum(c for k, c in lefts.items() if abs(k - (margin + gaps[parity])) <= SAME_INDENT) < PAGE_LEFT_MIN_LINES:
+            continue
+        texts = [t for t in page.xpath('descendant::text') if ''.join(t.itertext()).strip()]
+        # Page() drops text that starts outside the page, so the page stays if a move puts the start of some text there
+        if any(not page_left <= float(t.get('left', 0)) + shift <= page_left + width for t in texts):
+            continue
+        for e in page.xpath('descendant::text'):
+            e.set('left', str(float(e.get('left', 0)) + shift))
+        # An image of the whole scanned page fills the page, so it cannot move with the text, but a figure on the page does
+        for e in page.xpath('descendant::image'):
+            left, image_width = float_attrs(e, 'left', 'width')
+            if page_left <= left + shift and left + shift + image_width <= page_left + width:
+                e.set('left', str(left + shift))
+        moved.append((int(page.get('number', 0)), shift))
+    return moved
+
+
 class PDFDocument:
     def __init__(self, xml: bytes, opts: Values, log: Log, pdf_path: str = '') -> None:
         from calibre.utils.xml_parse import safe_xml_fromstring
         # from calibre.rpdb import set_trace;  set_trace()
 
         self.opts, self.log, self.pdf_path = opts, log, pdf_path
+        # The spelling dictionary for the language of the document, if any,
+        # see spelling_dictionary()
+        self.dictionary_searched = False
+        self.recognized_by_dictionary: Callable[[str], bool] | None = None
+        # The locale of that dictionary, to find the hyphenation rules of the
+        # language, see hyphenation_dictionary()
+        self.dictionary_locale: DictionaryLocale | None = None
+        self.hyphenation_searched = False
+        self.hyphenation_rules: object | None = None
 
         # Check for a testable value
         if self.opts.pdf_header_regex is None:
@@ -1968,6 +2496,8 @@ class PDFDocument:
             self.fonts.append(Font(spec))
             self.font_map[self.fonts[-1].id] = self.fonts[-1]
 
+        for num, shift in align_page_margins(self.root):
+            self.log.debug(f'Moved page {num} by {shift:g} to the margin of the other pages of its side')
         self.pages: list[Page] = []
         for page in self.root.xpath('//page'):
             page = Page(page, self.font_map, opts, log, idc)
@@ -2001,6 +2531,7 @@ class PDFDocument:
         if self.opts.pdf_header_skip > 0 or self.opts.pdf_footer_skip > 0:
             self.remove_header_footer()
         self.remove_running_heads(auto_header, auto_footer)
+        self.remove_repeated_heads(auto_header, auto_footer)
 
         # Work out document dimensions from page format
         for page in self.pages:
@@ -2025,6 +2556,11 @@ class PDFDocument:
 
         # Join paragraphs across page boundaries
         self.merge_pages(idc)
+
+        # Remove the hyphens of words split over two lines, and join large
+        # initial letters to the rest of their words
+        self.dehyphenate()
+        self.join_initials()
 
         # self.linearize()
         self.render()
@@ -2457,6 +2993,263 @@ class PDFDocument:
                         if t in page.texts:
                             page.texts.remove(t)
 
+    def dehyphenate(self) -> None:
+        """
+        Decide for each line that was joined to the next after a hyphen,
+        whether the hyphen splits a word in two, and is removed, or is part of
+        a hyphenated word, and is kept. The document itself is used as the
+        dictionary, as it is in any language and has names and made up words,
+        whichever of the word with and without the hyphen is found elsewhere
+        in it is used. Words found in neither form are looked up in a spelling
+        dictionary for the language of the document. A word that is not in the
+        dictionary either, such as a name, is joined if another form of it,
+        such as the same name with a different ending, is found elsewhere in
+        the document and the hyphenation rules of the language allow a line to
+        break it there. Otherwise the hyphen is kept.
+        """
+        texts = [t for page in self.pages for t in page.texts if any(j in t.raw or j in t.text_as_string for j in (HYPHEN_JOIN, HYPHEN_SPACE_JOIN))]
+        if not texts:
+            return
+        # The words of the document, other than the parts of words split
+        # over two lines, as they are what is being decided
+        counts: dict[str, int] = {}
+        for page in self.pages:
+            for t in page.texts:
+                # Soft hyphens inside words are not where words end
+                for word in WORD.findall(SPLIT_WORD.sub(' ', t.text_as_string).replace(SOFT_HYPHEN, '')):
+                    word = word.lower()
+                    counts[word] = counts.get(word, 0) + 1
+        decisions: dict[tuple[str, str], bool] = {}
+        sorted_words: list[str] = []
+
+        def other_form_in_document(word: str, split_at: int) -> bool:
+            # See OTHER_FORM_ENDING
+            stem = word[: max(split_at + 1, len(word) - OTHER_FORM_ENDING)]
+            if len(stem) >= len(word) or len(stem) < OTHER_FORM_MIN_STEM:
+                return False
+            if not sorted_words:
+                sorted_words.extend(sorted(counts))
+            for i in range(bisect_left(sorted_words, stem), len(sorted_words)):
+                w = sorted_words[i]
+                if not w.startswith(stem):
+                    break
+                # Not an unrelated longer word with the same start
+                if len(w) - len(stem) <= OTHER_FORM_MAX_EXTRA:
+                    return True
+            return False
+
+        def is_name(first: str, second: str, recognized: Callable[[str], bool]) -> bool:
+            # A word not in the dictionary, such as a name, see OTHER_FORM_ENDING.
+            # Both parts being in the dictionary means a compound word.
+            if not second[:1].islower() or (recognized(first) and recognized(second)):
+                return False
+            word = (first + second).lower()
+            # Lowercasing can change the length of a word, making split_at wrong
+            return len(word) == len(first) + len(second) and other_form_in_document(word, len(first)) and self.is_hyphenation_point(word, len(first))
+
+        def remove_hyphen(first: str, second: str) -> bool:
+            key = first, second
+            ans = decisions.get(key)
+            if ans is None:
+                joined = counts.get((first + second).lower(), 0)
+                hyphenated = counts.get(f'{first}-{second}'.lower(), 0) + counts.get(f'{first}\u2010{second}'.lower(), 0)
+                if joined or hyphenated:
+                    ans = joined > hyphenated
+                else:
+                    recognized = self.spelling_dictionary(counts)
+                    ans = recognized is not None and (recognized(first + second) or is_name(first, second, recognized))
+                decisions[key] = ans
+            return ans
+
+        for t in texts:
+            # The decisions, in order, are made from the text, as markup in
+            # the raw HTML can split the parts of the word anywhere. The hyphen
+            # before each mark in the text and the HTML is kept or removed.
+            keep = [
+                # See SOFT_HYPHEN
+                m.group(2) != SOFT_HYPHEN and (m.group(1) is None or m.group(5) is None or not remove_hyphen(m.group(1), m.group(5)))
+                for m in SPLIT_WORD_AT_JOIN.finditer(t.text_as_string)
+            ]
+            t.text_as_string = resolve_hyphen_joins(t.text_as_string, keep)
+            if len(HYPHEN_AT_JOIN.findall(t.raw)) == len(keep):
+                t.raw = resolve_hyphen_joins(t.raw, keep)
+            else:
+                t.raw = resolve_hyphen_joins(t.raw, [])
+
+    def join_initials(self) -> None:
+        """
+        Decide for each large initial letter whether it is the first letter of
+        the word after it, as the "I" of "In", or a word by itself, as the "I"
+        of "I am", using the words of the document. A letter that is never a
+        word by itself in the document starts the word after it. Otherwise it
+        does if the word with it is more common in the document than the word
+        without it, or if they are equally common, unless only the word
+        without it is in the spelling dictionary.
+        """
+        texts = [t for page in self.pages for t in page.texts if INITIAL_JOIN in t.raw or INITIAL_JOIN in t.text_as_string]
+        if not texts:
+            return
+        counts: dict[str, int] = {}
+        for page in self.pages:
+            for t in page.texts:
+                for word in WHOLE_WORD.findall(INITIAL_WORD.sub(' ', t.text_as_string)):
+                    word = word.lower()
+                    counts[word] = counts.get(word, 0) + 1
+
+        def joined(initial: str, rest: str) -> bool:
+            if not counts.get(initial.lower()):
+                return True
+            with_initial, without = counts.get((initial + rest).lower(), 0), counts.get(rest.lower(), 0)
+            if with_initial != without:
+                return with_initial > without
+            # Neither is more common, as when neither is used elsewhere in the
+            # document, so if only one of them is a word, it is used, and
+            # otherwise the rest of the word is taken to be a part of a word,
+            # such as a name
+            recognized = self.spelling_dictionary(counts)
+            if recognized is not None and recognized(rest) and not recognized(initial + rest):
+                return False
+            return True
+
+        for t in texts:
+            # The decisions, in order, made from the text, as the markup can
+            # come between the initial and the rest of the word in any way
+            separators = [
+                '' if m is not None and joined(m.group(1)[-1], m.group(4)) else ' '
+                for m in (INITIAL_WORD.match(t.text_as_string, max(0, i - 1)) for i in find_all(t.text_as_string, INITIAL_JOIN))
+            ]
+            t.text_as_string = replace_in_order(t.text_as_string, INITIAL_JOIN, separators)
+            if t.raw.count(INITIAL_JOIN) == len(separators):
+                t.raw = replace_in_order(t.raw, INITIAL_JOIN, separators)
+            else:
+                t.raw = t.raw.replace(INITIAL_JOIN, ' ')
+
+    def spelling_dictionary(self, counts: dict[str, int]) -> Callable[[str], bool] | None:
+        # The spelling dictionary that recognises the most of the common words
+        # of the document, if it recognises most of them, as PDF files rarely
+        # say what language they are in. Found the first time it is needed.
+        if not self.dictionary_searched:
+            self.dictionary_searched = True
+            if (d := self.find_spelling_dictionary(counts)) is not None:
+                self.recognized_by_dictionary, self.dictionary_locale = d.obj.recognized, d.primary_locale
+        return self.recognized_by_dictionary
+
+    def find_spelling_dictionary(self, counts: dict[str, int]) -> LoadedDictionary | None:
+        from calibre.spell.dictionary import dictionary_recognizing_words
+
+        sample = [w for w in sorted(counts, key=counts.__getitem__, reverse=True) if w.isalpha()][:DICTIONARY_SAMPLE_WORDS]
+        return dictionary_recognizing_words(sample, DICTIONARY_MIN_RECOGNIZED, self.log)
+
+    def hyphenation_dictionary(self) -> object | None:
+        # The hyphenation rules for the language of the spelling dictionary,
+        # loaded the first time they are needed
+        if not self.hyphenation_searched and self.dictionary_locale is not None:
+            self.hyphenation_searched = True
+            lc, cc = self.dictionary_locale
+            locale = f'{lc}_{cc}' if cc else lc
+            try:
+                from calibre.utils.hyphenation.hyphenate import dictionary_for_locale
+
+                self.hyphenation_rules = dictionary_for_locale(locale)
+            except Exception as e:
+                self.log.warning(f'Could not load the hyphenation rules for {locale}: {e}')
+            else:
+                if self.hyphenation_rules is None:
+                    self.log.debug(f'No hyphenation rules for {locale}, split words not in the dictionary keep their hyphen')
+        return self.hyphenation_rules
+
+    def is_hyphenation_point(self, word: str, split_at: int) -> bool:
+        # Whether the hyphenation rules allow a break in the lowercase word
+        # after its first split_at letters, see HYPHENATION_MIN_BEFORE
+        if split_at < HYPHENATION_MIN_BEFORE or len(word) - split_at < HYPHENATION_MIN_AFTER:
+            return False
+        if (rules := self.hyphenation_dictionary()) is None:
+            return False
+        from calibre_extensions import hyphen
+
+        try:
+            parts = hyphen.simple_hyphenate(rules, word).split('=')
+        except ValueError:
+            return False  # A word needing non-standard hyphenation, with replacements
+        return split_at in accumulate(map(len, parts[:-1]))
+
+    def remove_repeated_heads(self, header: bool, footer: bool) -> None:
+        """
+        Remove running heads without page numbers, such as the title of a
+        book or of its chapters, which changes from chapter to chapter, so
+        they are not found by find_header_footer(). They are recognised by
+        being a short line at the top or bottom of pages, outside the area of
+        the page where the body text usually is, the same as on nearby pages.
+        A heading at the top of a page starting a chapter is not on nearby
+        pages, and a line of the body text is inside the body area.
+        """
+        # (at top, text) -> [(page index, the texts of the line)]
+        lines: dict[tuple[bool, str], list[tuple[int, list[Text]]]] = {}
+        for idx, page in enumerate(self.pages):
+            if not page.texts:
+                continue
+            ends: list[tuple[bool, list[Text]]] = []
+            if header:
+                top = min(t.top for t in page.texts)
+                ends.append((True, [t for t in page.texts if abs(t.top - top) <= SAME_SPACE]))
+            if footer:
+                bottom = max(t.bottom for t in page.texts)
+                ends.append((False, [t for t in page.texts if abs(t.bottom - bottom) <= SAME_SPACE]))
+            for at_top, line in ends:
+                rest = [t for t in page.texts if t not in line]
+                if not rest:
+                    continue  # The only line of the page
+                # A running head is set apart from the body by at least a line,
+                # unlike, say, the headings of the columns of a table that
+                # continues over several pages, which are just above its rows
+                height = max(t.height for t in line)
+                if at_top:
+                    gap = min(t.top for t in rest) - max(t.bottom for t in line)
+                else:
+                    gap = min(t.top for t in line) - max(t.bottom for t in rest)
+                if gap < height:
+                    continue
+                words = ' '.join(t.text_as_string for t in sorted(line, key=attrgetter('left'))).split()
+                if words and len(words) <= RUNNING_HEAD_MAX_WORDS:
+                    lines.setdefault((at_top, ' '.join(words)), []).append((idx, line))
+        # The lines that are the same as on a nearby page
+        repeated: list[tuple[bool, int, list[Text]]] = []
+        for (at_top, text), occurrences in lines.items():
+            if len(occurrences) < RUNNING_HEAD_MIN_PAGES:
+                continue
+            indices = [idx for idx, line in occurrences]
+            near = [
+                (idx, line)
+                for i, (idx, line) in enumerate(occurrences)
+                if (i > 0 and idx - indices[i - 1] <= REPEATED_HEAD_MAX_DISTANCE)
+                or (i + 1 < len(indices) and indices[i + 1] - idx <= REPEATED_HEAD_MAX_DISTANCE)
+            ]
+            if len(near) >= RUNNING_HEAD_MIN_PAGES:
+                repeated.extend((at_top, idx, line) for idx, line in near)
+        if not repeated:
+            return
+        # Where the body text usually starts and ends on pages
+        in_repeated = {id(t) for at_top, idx, line in repeated for t in line}
+        body_tops: dict[float, int] = {}
+        body_bottoms: dict[float, int] = {}
+        for page in self.pages:
+            body = [t for t in page.texts if id(t) not in in_repeated]
+            if body:
+                body_top, body_bottom = min(t.top for t in body), max(t.bottom for t in body)
+                body_tops[body_top] = body_tops.get(body_top, 0) + 1
+                body_bottoms[body_bottom] = body_bottoms.get(body_bottom, 0) + 1
+        usual_top = max(body_tops, key=lambda k: (body_tops[k], -k)) if body_tops else 0
+        usual_bottom = max(body_bottoms, key=lambda k: (body_bottoms[k], k)) if body_bottoms else 0
+        for at_top, idx, line in repeated:
+            if at_top and max(t.bottom for t in line) > usual_top:
+                continue
+            if not at_top and min(t.top for t in line) < usual_bottom:
+                continue
+            page = self.pages[idx]
+            for t in line:
+                if t in page.texts:
+                    page.texts.remove(t)
+
     def remove_header_footer(self) -> None:
         # Remove any header/footer lines from all pages
         for page in self.pages:
@@ -2574,7 +3367,7 @@ class PDFDocument:
                                 and (len(self.pages[pind + 1].texts) == 0 or self.pages[pind + 1].texts[0].top > self.pages[pind + 1].imgs[0].top)
                             ):
                                 page.page_break_after = True
-                    elif re.match(r'.*[a-z,]\s*$', last_line.text_as_string) is not None or last_line.final_width > page.width * self.opts.unwrap_factor:
+                    elif re.match(r'.*[a-z,]\s*$', last_line.text_as_string) is not None or last_line.final_width > page.unwrap_width(last_line):
                         candidate = page
                 else:
                     candidate = None
