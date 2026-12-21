@@ -20,7 +20,7 @@ class Reuters(BasicNewsRecipe):
         'Reuters, the news and media division of Thomson Reuters, is the world’s largest multimedia news provider, '
         'reaching billions of people worldwide every day. Reuters provides business, financial, national and international '
         'news to professionals via desktop terminals, the world’s media organizations, industry events and directly to consumers. '
-        'Uses the camoufox browser, which is downloaded on first use, as reuters.com blocks every lighter way of fetching its pages.'
+        'Uses the Camoucat browser, which is downloaded on first use, as reuters.com blocks every lighter way of fetching its pages.'
     )
     masthead_url = 'https://upload.wikimedia.org/wikipedia/commons/9/9e/Reuters_logo_2024.svg'
     cover_url = 'https://yt3.googleusercontent.com/ytc/AIdro_mk43b9eQwN15ZBDyMPDaElxvw4V-oUS9XDUvVnYB3gA9yA=s1024'
@@ -36,7 +36,9 @@ class Reuters(BasicNewsRecipe):
 
     # reuters.com is behind an anti-bot service that answers every lighter way
     # of asking for a page, the mobile API included, with a 401 and an
-    # interstitial, see calibre.web.automate.bot_check
+    # interstitial, see calibre.web.automate.bot_check. The real browser is
+    # answered the same way until the interstitial's scripts have scored it,
+    # which is why the 401 is one of the statuses retry_bot_checks() retries.
     browser_type = 'camoufox'
     # No delay between requests, deliberately: any delay at all makes calibre
     # download on a single thread, and a browser that navigates to every

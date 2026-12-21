@@ -9,12 +9,14 @@ import time
 from collections import namedtuple
 from glob import glob
 from threading import Event
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Never
 from unittest import skipIf
 
 from calibre.ptempfile import TemporaryDirectory
 from calibre.srv.pre_activated import has_preactivated_support
 from calibre.srv.tests.base import BaseTest, TestServer
+from calibre.srv.utils import ServerLog
 from calibre.utils.certgen import create_server_cert
 from calibre.utils.monotonic import monotonic
 
@@ -108,6 +110,71 @@ class LoopTest(BaseTest):
         "Test falling back to default interface"
         with TestServer(lambda data: data.path[0] + data.read(), listen_on='1.1.1.1', fallback_to_detected_interface=True) as server:
             self.assertNotEqual('1.1.1.1', server.address[0])
+
+    def test_no_fallback_for_explicit_interface(self) -> None:
+        "Test that binding to an explicit interface does not fall back unless enabled"
+        from calibre.srv.http_response import create_http_handler
+        from calibre.srv.loop import ServerLoop
+        from calibre.srv.opts import Options
+
+        loop = ServerLoop(create_http_handler(lambda data: ''), opts=Options(listen_on='1.1.1.1', port=0), log=ServerLog(level=ServerLog.ERROR))
+        try:
+            with self.assertRaises(OSError) as cm:
+                loop.initialize_socket()
+            self.assertIn('1.1.1.1:', str(cm.exception))
+            self.assertIsNone(loop.socket)
+        finally:
+            loop.close_control_connection()
+            loop.log.close()
+
+    def test_listen_on_normalization(self) -> None:
+        "Test that quotes and whitespace around listen_on are removed and invalid values detected"
+        from calibre.srv.opts import Options, normalize_listen_on, parse_config_file, validate_listen_on
+
+        for raw, expected in {
+            None: None,
+            '': None,
+            '  ': None,
+            '""': None,
+            '::': '::',
+            '"::"': '::',
+            " '127.0.0.1' ": '127.0.0.1',
+            '"\'::\'"': '::',
+            '"::': '"::',
+            '"': '"',
+        }.items():
+            self.ae(normalize_listen_on(raw), expected, repr(raw))
+        self.ae(Options(listen_on='"::"').listen_on, '::')
+        with TemporaryDirectory() as tdir:
+            path = os.path.join(tdir, 'server-config.txt')
+            with open(path, 'w') as f:
+                f.write('listen_on "0.0.0.0"\n')
+            self.ae(parse_config_file(path).listen_on, '0.0.0.0')
+
+        for valid in (None, '', '::', '"::"', '0.0.0.0', '127.0.0.1', 'fe80::1%1', 'localhost'):
+            self.assertIsNone(validate_listen_on(valid), repr(valid))
+        # Only use values that fail the syntax check, so that no slow DNS lookups are made
+        for invalid in ('"::', '"::"x', 'not an address', 'a..b', '-a', 'a' * 64):
+            self.assertIsNotNone(validate_listen_on(invalid), repr(invalid))
+
+    def test_quoted_listen_on_binds(self) -> None:
+        "Test that the server binds when listen_on has surrounding quotes and was not normalized, as from the command line"
+        from calibre.srv.http_response import create_http_handler
+        from calibre.srv.loop import ServerLoop
+        from calibre.srv.opts import Options
+
+        opts = Options(port=0)
+        opts.listen_on = '"127.0.0.1"'
+        loop = ServerLoop(create_http_handler(lambda data: ''), opts=opts, log=ServerLog(level=ServerLog.ERROR))
+        try:
+            loop.initialize_socket()
+            assert loop.socket is not None
+            self.ae(loop.socket.getsockname()[0], '127.0.0.1')
+        finally:
+            if loop.socket is not None:
+                loop.socket.close()
+            loop.close_control_connection()
+            loop.log.close()
 
     @skipIf(True, 'Disabled as it is failing on the build server, need to investigate')
     def test_bonjour(self) -> None:
@@ -224,6 +291,37 @@ class LoopTest(BaseTest):
                 subject = dict(x[0] for x in cert['subject'])
                 self.ae(subject['commonName'], address)
 
+    def test_invalid_ssl_config(self) -> None:
+        "Test that unloadable or mismatched SSL certificate and key are rejected"
+        from calibre.srv.loop import InvalidSSLConfig, create_ssl_context
+
+        with TemporaryDirectory('srv-test-ssl') as tdir:
+            cert_file, key_file, ca_file = (os.path.join(tdir, x) for x in 'cka')
+            create_server_cert('127.0.0.1', ca_file, cert_file, key_file, key_size=2048)
+            create_ssl_context(cert_file, key_file)
+            garbage = os.path.join(tdir, 'garbage')
+            with open(garbage, 'w') as f:
+                f.write('not a certificate')
+            for certfile, keyfile in (
+                (os.path.join(tdir, 'missing'), key_file),
+                (garbage, key_file),
+                (cert_file, garbage),
+                (key_file, cert_file),
+                (ca_file, key_file),  # key does not match the certificate
+            ):
+                with self.assertRaises(InvalidSSLConfig):
+                    create_ssl_context(certfile, keyfile)
+
+    def test_incomplete_ssl_config(self) -> None:
+        "Test that the server refuses to start with only one of the SSL certificate and key"
+        from calibre.srv.loop import IncompleteSSLConfig, ServerLoop
+        from calibre.srv.opts import Options
+
+        for kw, missing in (({'ssl_certfile': 'cert.pem'}, 'ssl_keyfile'), ({'ssl_keyfile': 'key.pem'}, 'ssl_certfile')):
+            with self.assertRaises(IncompleteSSLConfig) as cm:
+                ServerLoop(lambda *a: None, opts=Options(**kw))  # ty: ignore[invalid-argument-type]
+            self.assertIn(missing, str(cm.exception))
+
     @skipIf(not has_preactivated_support, 'pre_activated_socket not available')
     def test_socket_activation(self) -> None:
         "Test socket activation"
@@ -299,7 +397,9 @@ class LoopTest(BaseTest):
             return jm.job_status(jid)[0]
 
         # Start jobs
-        job_id1 = jm.start_job('simple test', 'calibre.srv.jobs', 'sleep_test', args=(1.0,))
+        # Jobs 2 and 3 are checked to be waiting as soon as they are started, so
+        # job 1 does not need to run for long to keep them waiting
+        job_id1 = jm.start_job('simple test', 'calibre.srv.jobs', 'sleep_test', args=(0.1,))
         job_id2 = jm.start_job('t2', 'calibre.srv.jobs', 'sleep_test', args=(3,))
         job_id3 = jm.start_job('err test', 'calibre.srv.jobs', 'error_test')
 
@@ -315,7 +415,7 @@ class LoopTest(BaseTest):
         self.assertEqual(status, 'finished')
         self.assertFalse(was_aborted)
         self.assertFalse(tb)
-        self.assertEqual(result, 1.0)
+        self.assertEqual(result, 0.1)
 
         # Job 2
         job_id = job_id2
@@ -357,6 +457,20 @@ class LoopTest(BaseTest):
         self.assertFalse(jm.cancelled_job_ids)
         jm.start_job('simple test', 'calibre.srv.jobs', 'sleep_test', args=(1.0,))
         jm.shutdown(), jm.wait_for_shutdown(monotonic() + 1)
+
+        # A max_job_time of zero means no limit
+        jm = JobsManager(O(1, 0), FakeLog())
+        job = SimpleNamespace(done=False, abort_event=Event(), start_time=monotonic() - 1000)
+        jm.jobs[0] = job  # type: ignore[assignment]
+        jm.update_max_block()
+        self.assertIsNone(jm.max_block)
+        jm.abort_hanging_jobs()
+        self.assertFalse(job.abort_event.is_set())
+        jm.max_job_time = 60
+        jm.update_max_block()
+        self.assertEqual(jm.max_block, 0)
+        jm.abort_hanging_jobs()
+        self.assertTrue(job.abort_event.is_set())
 
 
 def find_tests() -> unittest.TestSuite:

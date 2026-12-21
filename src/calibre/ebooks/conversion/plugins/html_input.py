@@ -29,7 +29,7 @@ def sanitize_file_name(x: str) -> str:
     for ch in '?&=;#/\\':
         ans = ans.replace(ch, '_')
         q = quote(ch, safe='')
-        ans = re.sub(f'\\{q}', '_', ans, flags=re.I)
+        ans = re.sub(f'\\{q}', '_', ans, flags=re.IGNORECASE)
     ans = ans.strip().rstrip('.')
     ans, ext = ans.rpartition('.')[::2]
     return (ans.strip() + '.' + ext.strip()).rstrip('.')
@@ -70,6 +70,7 @@ class HTMLInput(InputFormatPlugin):
                 'files into a standard folder hierarchy. Only use this option '
                 'if you know what you are doing as it can result in various '
                 'nasty side effects in the rest of the conversion pipeline.'
+                ' This option is only supported when the input is an OPF file, not an HTML file.'
             ),
         ),
         OptionRecommendation(
@@ -89,6 +90,10 @@ class HTMLInput(InputFormatPlugin):
         # realpath so /var and /private/var compare equal on macOS
         self.root_dir_of_input = os.path.normcase(get_long_path_name(os.path.abspath(os.path.realpath(os.path.abspath(basedir)))).rstrip(os.sep) + os.sep)
 
+    def is_inside_root_dir_of_input(self, path: str) -> bool:
+        q = os.path.normcase(get_long_path_name(os.path.abspath(os.path.realpath(path))))
+        return q.startswith(self.root_dir_of_input)
+
     def convert(self, stream: IO[bytes], options: Values, file_ext: str, log: Log, accelerators: dict[str, str]) -> OEBBook:
         opts = options
         self._is_case_sensitive = None
@@ -107,9 +112,9 @@ class HTMLInput(InputFormatPlugin):
         if file_ext != 'opf':
             if opts.dont_package:
                 raise ValueError('The --dont-package option is not supported for an HTML input file')
-            from calibre.ebooks.metadata.html import get_metadata
+            from calibre.ebooks.metadata.html import get_metadata_
 
-            mi = get_metadata(stream)
+            mi = get_metadata_(stream.read(), encoding=opts.input_encoding)
             if fname:
                 from calibre.ebooks.metadata.meta import metadata_from_filename
 
@@ -182,6 +187,16 @@ class HTMLInput(InputFormatPlugin):
 
         filelist = get_filelist(htmlpath, basedir, opts, log)
         filelist = [f for f in filelist if not f.is_binary]
+        if not opts.allow_local_files_outside_root:
+            # Links in the HTML files are followed to find more HTML files,
+            # ensure they are inside the document root.
+            allowed = []
+            for f in filelist:
+                if self.is_inside_root_dir_of_input(f.path):
+                    allowed.append(f)
+                else:
+                    log.warn(f'Not adding {f.path} as it is outside the document root: {self.root_dir_of_input}')
+            filelist = allowed
         htmlfile_map = {}
         for f in filelist:
             path = f.path
@@ -299,11 +314,10 @@ class HTMLInput(InputFormatPlugin):
         if not link:
             return None, None
         link = os.path.abspath(os.path.realpath(link))
-        q = os.path.normcase(get_long_path_name(link))
-        if not q.startswith(self.root_dir_of_input):
+        if not self.is_inside_root_dir_of_input(link):
             if not self.opts.allow_local_files_outside_root:
-                if os.path.exists(q):
-                    self.log.warn(f'Not adding {q} as it is outside the document root: {self.root_dir_of_input}')
+                if os.path.exists(link):
+                    self.log.warn(f'Not adding {link} as it is outside the document root: {self.root_dir_of_input}')
                 return None, None
         return link, frag
 

@@ -8,6 +8,7 @@ import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import patch
 
 from kgcss import RuleType, Stylesheet
 from lxml import etree
@@ -16,6 +17,8 @@ from calibre.ebooks.oeb.base import CSS_MIME, XHTML_MIME, OEBBook, rewrite_links
 from calibre.utils.logging import DevNull
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from calibre.ebooks.oeb.stylizer import Stylizer
 
 HTML = '<html xmlns="http://www.w3.org/1999/xhtml"><head>{head}</head><body>{body}</body></html>'
@@ -89,6 +92,32 @@ class StylizerTest(unittest.TestCase):
         ans = root.xpath(f'//*[@id="{eid}"]')[0]
         assert isinstance(ans, etree._Element)
         return ans
+
+    def test_img_size(self) -> None:
+        s = self.stylizer(
+            '<img id="a" src="img/a.png" class="a"/><img id="b" src="img/a.png" class="b"/>'
+            '<img id="c" src="img/a.png" class="c"/><img id="d" src="img/a.png" class="d"/><img id="e" src="img/a.png" class="e"/>',
+            '''
+            img { width: 300pt; height: 300pt }
+            .a { object-fit: contain }
+            .b { object-fit: scale-down }
+            .d { height: auto }
+            .e { width: 30pt; height: 30pt; object-fit: scale-down }
+            ''',
+        )
+
+        def size(eid: str, width: float, height: float) -> tuple[int, int]:
+            w, h = s.style(self.elem(s, eid)).img_size(width, height)
+            return round(w), round(h)
+
+        self.assertEqual(size('a', 100, 200), (150, 300))
+        self.assertEqual(size('a', 200, 100), (300, 150))
+        # scale-down does not enlarge the image, 100px is 72pt at the 100 dpi of the default profile
+        self.assertEqual(size('b', 100, 200), (72, 144))
+        self.assertEqual(size('e', 100, 200), (15, 30))
+        # Without object-fit the image is stretched to fill the box
+        self.assertEqual(size('c', 100, 200), (300, 300))
+        self.assertEqual(size('d', 100, 200), (300, 600))
 
     def test_cascade(self) -> None:
         s = self.stylizer(
@@ -221,6 +250,15 @@ class HelpersTest(unittest.TestCase):
         }.items():
             self.assertEqual(html_attribute_color(raw), expected, raw)
 
+    def test_remove_color_from_background(self) -> None:
+        from calibre.ebooks.oeb.transforms.flatcss import remove_color_from_background as r
+
+        self.assertEqual(r('url(a.jpg) no-repeat center'), 'url(a.jpg) no-repeat center')
+        self.assertEqual(r('red url(a.jpg) no-repeat center / cover'), 'url(a.jpg) no-repeat center / cover')
+        self.assertEqual(r('url(red.png), url(b.png) rgb( 1, 2, 3 )'), 'url(red.png), url(b.png)')
+        self.assertEqual(r('#fff'), '')
+        self.assertEqual(r('inherit'), 'inherit')
+
     def test_single_class_name(self) -> None:
         from kgcss import parse_selectors
 
@@ -287,6 +325,129 @@ class ConversionTest(unittest.TestCase):
             self.assertIn('.\\32 y {', css)
             # Invalid colors of <font> are dropped
             self.assertNotIn('color:;', css.replace(' ', ''))
+
+    def flattened_css(
+        self, css: str, body: str, recommendations: list[tuple[str, object, int]], renderer_base_font_size: float | None = None
+    ) -> Callable[[str, str], str | None]:
+        """Convert the HTML to EPUB and return a function to get the value of a
+        CSS property for the element whose text, or with a trailing /, whose
+        child's text is the specified text"""
+        from calibre.ebooks.conversion.plumber import Plumber
+        from calibre.ebooks.oeb.polish.container import get_container
+
+        with TemporaryDirectory() as tdir:
+            src = os.path.join(tdir, 'index.html')
+            with open(src, 'w') as f:
+                f.write(HTML.format(head=f'<style>{css}</style>', body=body))
+            dest = os.path.join(tdir, 'out.epub')
+            p = Plumber(src, dest, DevNull())
+            p.merge_ui_recommendations([('no_default_epub_cover', True, 1), *recommendations])
+            if renderer_base_font_size is None:
+                p.run()
+            else:
+                # Simulate an output format whose renderer has a different
+                # default font size, such as PDF. The plugin object is shared,
+                # so the patch must be undone.
+                with patch.object(p.output_plugin, 'renderer_base_font_size', return_value=renderer_base_font_size):
+                    p.run()
+            c = get_container(dest, tweak_mode=True)
+            stylesheet = c.raw_data('stylesheet.css', decode=True)
+            assert isinstance(stylesheet, str)
+            (name,) = (n for n, mt in c.mime_map.items() if mt in ('application/xhtml+xml', 'text/html') and 'titlepage' not in n)
+            root = c.parsed(name)
+            assert isinstance(root, etree._Element)
+
+        def prop(text: str, name: str) -> str | None:
+            if text in ('html', 'body', 'h1'):
+                (e,) = root.xpath(f'//*[local-name()="{text}"]')
+            else:
+                (e,) = root.xpath(f'//*[local-name()="p" and text()="{text.rstrip("/")}"]')
+                if text.endswith('/'):
+                    e = e.getparent()
+            ans = None
+            for cls in e.get('class', '').split():
+                rule = stylesheet.partition(f'.{cls} {{')[2].partition('}')[0]
+                for line in rule.splitlines():
+                    k, _, v = line.partition(':')
+                    if k.strip() == name:
+                        ans = v.strip().rstrip(';')
+            return ans
+
+        return prop
+
+    def test_font_mapper_base_font_size(self) -> None:
+        from calibre.ebooks.oeb.transforms.flatcss import FontMapper
+
+        key = (5, 7, 9, 12, 13.5, 17, 20, 22, 24)
+        # text at the base font size is mapped to the base font size, even
+        # when it is not in the key
+        for base in (11.5, 12, 15):
+            self.assertEqual(FontMapper(10, base, key)[10], base)
+        # other sizes are mapped to sizes in the key
+        self.assertIn(FontMapper(10, 11.5, key)[20], key)
+
+    def test_minimum_line_height_with_rescaling(self) -> None:
+        css = 'body { font-size: 12pt } .abs { line-height: 14.4pt } .rel { line-height: 1.3 }'
+        body = '<p class="abs">a</p><div class="abs"><p>b</p></div><p class="rel">c</p>'
+        prop = self.flattened_css(css, body, [('base_font_size', 15, 1)])
+        # Absolute line heights do not scale with the font size, so must be
+        # increased to the minimum line height, even when the font size is
+        # inherited
+        self.assertEqual(prop('a', 'line-height'), '1.2')
+        self.assertEqual(prop('b/', 'line-height'), '1.2')
+        # Relative line heights scale with the font size and must not be reduced
+        self.assertEqual(prop('c', 'line-height'), '1.3')
+
+    def test_renderer_base_font_size(self) -> None:
+        # The renderer, for example for PDF output, renders the base font size
+        # of the output profile (12pt) at 15pt
+        css = 'body { font-size: 12pt } .abs { line-height: 15pt } .rel { line-height: 1.3 }'
+        body = '<p class="abs">a</p><p class="rel">b</p><p>c</p>'
+        prop = self.flattened_css(css, body, [], renderer_base_font_size=15)
+        self.assertEqual(prop('body', 'font-size'), '1em')
+        # 15pt is less than the minimum line height of the rendered 15pt font
+        self.assertEqual(prop('a', 'line-height'), '1.2')
+        self.assertEqual(prop('b', 'line-height'), '1.3')
+        # Absolute line heights specified by the user are relative to the rendered font size
+        prop = self.flattened_css(css, body, [('line_height', 18, 1)], renderer_base_font_size=15)
+        self.assertEqual(prop('c', 'line-height'), '1.2em')
+        # A user specified base font size is the size of the rendered text
+        prop = self.flattened_css(css, body, [('base_font_size', 12, 1)], renderer_base_font_size=15)
+        self.assertEqual(prop('body', 'font-size'), '0.8em')
+        self.assertEqual(prop('a', 'line-height'), '15pt')
+        # With font rescaling disabled, font sizes are not changed, so line heights should not be either
+        css = 'body { font-size: 12pt } p { font-size: 11pt; line-height: 14pt }'
+        prop = self.flattened_css(css, '<p>a</p>', [('disable_font_rescaling', True, 1)], renderer_base_font_size=15)
+        self.assertEqual(prop('a', 'line-height'), '14pt')
+
+    def test_line_height_without_rescaling(self) -> None:
+        # The em line height must be relative to the font size of the element,
+        # which is not changed when font rescaling is disabled
+        css = 'body { font-size: 10pt } .a { font-size: 20pt } .c { font-size: 5pt }'
+        body = '<p class="a">a</p><p>b</p><p class="c">c</p>'
+        prop = self.flattened_css(css, body, [('disable_font_rescaling', True, 1), ('minimum_line_height', 0, 1), ('line_height', 18, 1)])
+        self.assertEqual(prop('a', 'line-height'), '0.9em')
+        self.assertEqual(prop('b', 'line-height'), '1.8em')
+        self.assertEqual(prop('c', 'line-height'), '3.6em')
+
+    def test_inherited_line_height(self) -> None:
+        # Unitless line heights are inherited as is, so are relative to the
+        # font size of the element and must not be reduced to the minimum
+        css = 'body { font-size: 12pt; line-height: 1.5 } h1 { font-size: 24pt }'
+        prop = self.flattened_css(css, '<h1>h</h1><p>a</p>', [])
+        self.assertIsNone(prop('h1', 'line-height'))
+        # em line heights are inherited as an absolute length
+        css = 'body { font-size: 12pt; line-height: 1.5em } h1 { font-size: 24pt }'
+        prop = self.flattened_css(css, '<h1>h</h1><p>a</p>', [])
+        self.assertEqual(prop('h1', 'line-height'), '1.2')
+
+    def test_html_font_size(self) -> None:
+        # The font size of body is relative to the font size of html
+        css = 'html { font-size: 24pt } body { font-size: 12pt }'
+        prop = self.flattened_css(css, '<p>a</p>', [])
+        html_size, body_size = prop('html', 'font-size'), prop('body', 'font-size')
+        assert html_size is not None and body_size is not None
+        self.assertAlmostEqual(float(html_size[:-2]) * float(body_size[:-2]), 1)
 
 
 def find_tests() -> unittest.TestSuite:

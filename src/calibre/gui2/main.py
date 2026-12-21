@@ -84,7 +84,10 @@ various URL based actions is in the User Manual.
         default=[],
         action='append',
         dest='add_and_delete',
-        help=_('Add the book at the specified path to the library and then delete it. Works only for files inside the temporary folder of the system.'),
+        help=_(
+            'Add the book at the specified path to the library and then delete it. The file is deleted even if adding it fails or is canceled.'
+            ' Works only for files inside the temporary folder of the system.'
+        ),
     )
     setup_gui_option_parser(parser)
     return parser
@@ -555,7 +558,7 @@ def run_gui_(opts: Values, args: list[str], app: Application, gui_debug: str | N
         assert _main_ref is not None
         debugfile = _main_ref.gui_debug
         assert debugfile is not None
-        from calibre.gui2 import open_local_file
+        from calibre.gui2.dialogs.debug_log import show_debug_log
 
         if iswindows:
             # detach the stdout/stderr/stdin handles
@@ -567,7 +570,7 @@ def run_gui_(opts: Values, args: list[str], app: Application, gui_debug: str | N
                 f.seek(0)
                 f.truncate()
                 f.write(raw)
-        open_local_file(debugfile)
+        show_debug_log(debugfile)
     if runner.main:
         sip.delete(runner.main)
         runner.main = None
@@ -576,10 +579,6 @@ def run_gui_(opts: Values, args: list[str], app: Application, gui_debug: str | N
 
 
 singleinstance_name = 'GUI'
-
-
-class FailedToCommunicate(Exception):
-    pass
 
 
 def send_message(msg: str | bytes) -> bool:

@@ -46,6 +46,54 @@ def txtz_formatting_for_extension(file_ext: str) -> str | None:
     return TXTZ_FORMATTING_FOR_EXTENSION.get(file_ext.lower().lstrip('.'))
 
 
+BIG5_EXTENSIONS_ERROR_HANDLER = 'calibre-big5-extensions'
+
+
+def big5_extensions_error_handler(exc: UnicodeError) -> tuple[str, int]:
+    # uchardet reports Big5 for text that uses common Big5 extensions, such as
+    # Windows CP950 (e.g. 裏 and €) or Big5-HKSCS. Decode only the byte pairs that
+    # strict Big5 rejects, preferring HKSCS then CP950, which is how the WHATWG
+    # Big5 decoder used by browsers handles them. Valid Big5 bytes keep their
+    # existing Python big5 mappings.
+    if not isinstance(exc, UnicodeDecodeError):
+        raise exc
+    pair = exc.object[exc.start : exc.start + 2]
+    if len(pair) == 2:
+        for codec in ('big5hkscs', 'cp950'):
+            try:
+                return pair.decode(codec), exc.start + 2
+            except UnicodeDecodeError:
+                continue
+    return '\ufffd', exc.end
+
+
+def decode_txt(raw: bytes, encoding: str, autodetected: bool = False) -> str:
+    # Remove BOM from start of txt as its presence can confuse markdown
+    import codecs
+
+    if codecs.lookup(encoding).name.startswith(('utf-16', 'utf-32')):
+        # The UTF-16 and UTF-32 decoders need the BOM to detect the byte order
+        return raw.decode(encoding, 'replace').removeprefix('\ufeff')
+    for bom in (
+        codecs.BOM_UTF32_LE,
+        codecs.BOM_UTF32_BE,
+        codecs.BOM_UTF16_LE,
+        codecs.BOM_UTF16_BE,
+        codecs.BOM_UTF8,
+    ):
+        if raw.startswith(bom):
+            raw = raw[len(bom) :]
+            break
+    errors = 'replace'
+    if autodetected and codecs.lookup(encoding).name == 'big5':
+        try:
+            codecs.lookup_error(BIG5_EXTENSIONS_ERROR_HANDLER)
+        except LookupError:
+            codecs.register_error(BIG5_EXTENSIONS_ERROR_HANDLER, big5_extensions_error_handler)
+        errors = BIG5_EXTENSIONS_ERROR_HANDLER
+    return raw.decode(encoding, errors)
+
+
 class TXTInput(InputFormatPlugin):
     name = 'TXT Input'
     author = 'John Schember'
@@ -83,6 +131,9 @@ class TXTInput(InputFormatPlugin):
                 '* heuristic: {heuristic}\n'
                 '* textile: {textile}\n'
                 '* markdown: {markdown}\n'
+                'Note that for input files with the extensions .md, .markdown and .textile, '
+                'the formatting type associated with the extension is always used, regardless of this setting. '
+                'To treat such a file as plain text, rename it to have the .txt extension.\n'
                 'To learn more about Markdown see {url}'
             ).format(url='https://daringfireball.net/projects/markdown/', **ui_data['formatting_types']),
         ),
@@ -104,7 +155,10 @@ class TXTInput(InputFormatPlugin):
         OptionRecommendation(
             name='preserve_spaces',
             recommended_value=False,
-            help=_('Normally extra spaces are condensed into a single space. With this option all spaces will be displayed.'),
+            help=_(
+                'Normally extra spaces are condensed into a single space. With this option all spaces will be displayed.'
+                ' Do not use this with Markdown that has indented code blocks, as they will no longer be recognized as code.'
+            ),
         ),
         OptionRecommendation(
             name='txt_in_remove_indents',
@@ -117,6 +171,9 @@ class TXTInput(InputFormatPlugin):
             help=_(
                 'Enable extensions to Markdown syntax. Extensions are formatting that is not part '
                 'of the standard Markdown format. The extensions enabled by default: %default.\n'
+                'The meta extension is always enabled, to read book metadata such as the title and authors'
+                ' from the start of the document. If your document starts with a line such as'
+                ' "Note: Read this first", put a blank line before it to keep it in the text of the book.\n'
                 'To learn more about Markdown extensions, see {}\n'
                 'This should be a comma separated list of extensions to enable:\n'
             ).format('https://python-markdown.github.io/extensions/')
@@ -259,20 +316,7 @@ class TXTInput(InputFormatPlugin):
         if not ienc or ienc == 'ascii':
             ienc = 'utf-8'
             log.debug(f'No input encoding specified and could not auto detect using {ienc}')
-        # Remove BOM from start of txt as its presence can confuse markdown
-        import codecs
-
-        for bom in (
-            codecs.BOM_UTF16_LE,
-            codecs.BOM_UTF16_BE,
-            codecs.BOM_UTF8,
-            codecs.BOM_UTF32_LE,
-            codecs.BOM_UTF32_BE,
-        ):
-            if txt.startswith(bom):
-                txt = txt[len(bom) :]
-                break
-        txt = txt.decode(ienc, 'replace')
+        txt = decode_txt(txt, ienc, autodetected=not options.input_encoding)
 
         # Replace entities
         txt = xml_replace_entities(txt)
@@ -423,6 +467,72 @@ def find_tests() -> unittest.TestSuite:
             self.assertEqual(txtz_formatting_for_extension('.textile'), 'textile')
             self.assertIsNone(txtz_formatting_for_extension('.txt'))
 
+        def test_txt_decode_bom(self) -> None:
+            text = '\ufeffHello world.'
+            for enc in ('utf-16-be', 'utf-16-le', 'utf-32-be', 'utf-32-le'):
+                raw = text.encode(enc)
+                self.assertEqual(decode_txt(raw, enc), 'Hello world.')
+                self.assertEqual(decode_txt(raw, enc.rpartition('-')[0]), 'Hello world.')
+            self.assertEqual(decode_txt(text.encode('utf-8'), 'utf-8'), 'Hello world.')
+            self.assertEqual(decode_txt(text.encode('utf-8'), 'cp1252'), 'Hello world.')
+
+        def test_detected_big5_extensions(self) -> None:
+            # 裏 and € are CP950 extensions, ‧ and ～ are valid Big5 bytes that keep
+            # their Big5 mappings
+            text = '哈利‧波特走進屋裏，價錢是十€，～'
+            raw = text.encode('cp950')
+            expected = text.replace('‧', '•').replace('～', '∼')
+            self.assertEqual(decode_txt(raw, 'big5', autodetected=True), expected)
+            # Explicitly specified encodings are used as is
+            self.assertIn('\ufffd', decode_txt(raw, 'big5'))
+            self.assertEqual(decode_txt(raw, 'cp950', autodetected=True), text)
+            # 嘅 and 㗎 are HKSCS extensions
+            text = '佢嘅嘢㗎'
+            self.assertEqual(decode_txt(text.encode('big5hkscs'), 'big5', autodetected=True), text)
+            # Valid Big5 is unchanged, F9FE follows HKSCS and invalid or truncated
+            # sequences are still replaced, without swallowing the following ASCII
+            text = '地球♁，太陽☉。'
+            self.assertEqual(decode_txt(text.encode('big5'), 'big5', autodetected=True), text)
+            self.assertEqual(decode_txt(b'\xf9\xfe', 'big5', autodetected=True), '\uffed')
+            self.assertEqual(decode_txt(b'a\x80b\xa4', 'big5', autodetected=True), 'a\ufffdb\ufffd')
+            self.assertEqual(decode_txt(b'\xa4\x7fa', 'big5', autodetected=True), '\ufffd\x7fa')
+
+        def test_non_ascii_space_indent(self) -> None:
+            from calibre.ebooks.txt.processor import remove_indents
+            from calibre.ebooks.txt.processor import separate_paragraphs_print_formatted as sep
+
+            txt = '\u3000\u3000第一段的第一行\n第一段的第二行\n\u3000第二段\n\u2003Third\n\xa0\xa0Fourth\n \tFifth'
+            self.assertEqual(sep(txt), '\n' + txt.replace('\n', '\n\n').replace('\n\n第一段的第二行', '\n第一段的第二行'))
+            # Lines of only Unicode spaces do not start paragraphs, ASCII ones still do
+            for line in ('\u3000', '\xa0\xa0\xa0', ' \u3000 '):
+                self.assertEqual(sep(f'One\n{line}\nTwo'), f'One\n{line}\nTwo')
+            self.assertEqual(sep('One\n   \nTwo'), 'One\n\n   \nTwo')
+            # Separators that str.isspace() accepts are neither text nor line breaks
+            for txt in ('One\n\u3000\x1cTwo', 'One\n\u3000\u2029Two', 'One\n\x1c\x1cTwo'):
+                self.assertEqual(sep(txt), txt)
+            self.assertEqual(remove_indents('One\n\x1c\x1cTwo'), 'One\n\x1c\x1cTwo')
+            self.assertEqual(remove_indents('\u3000\u3000A\n \u3000B\n\xa0\xa0C\n\f\v\t D'), 'A\nB\nC\nD')
+
+        def test_wide_space_paragraph_detection(self) -> None:
+            from calibre.ebooks.txt.processor import detect_paragraph_type
+
+            line = '字' * 30
+            self.assertEqual(detect_paragraph_type(f'\u3000{line}\n{line}\n' * 20), 'print')
+
+        def test_cjk_line_joining(self) -> None:
+            from calibre.ebooks.txt.processor import block_to_single_line as join
+
+            self.assertEqual(join('第一行\n第二行。\n“引號”\nかな\nカナ\nＡ'), '第一行第二行。“引號”かなカナＡ')
+            self.assertEqual(join('中文\nLatin\n中文\n한국어\n한국어'), '中文 Latin 中文 한국어 한국어')
+            self.assertEqual(join('Latin—\n“Quote”'), 'Latin— “Quote”')
+
+        def test_preserve_spaces(self) -> None:
+            from calibre.ebooks.txt.processor import preserve_spaces
+
+            nbsp = '&nbsp;'
+            self.assertEqual(preserve_spaces('a b  c'), f'a b {nbsp}c')
+            self.assertEqual(preserve_spaces('  A  B\n   C   D\n E'), f'{nbsp * 2}A {nbsp}B\n{nbsp * 3}C {nbsp * 2}D\n E')
+
         def test_markdown_toc_ids(self) -> None:
             import re
 
@@ -437,6 +547,22 @@ def find_tests() -> unittest.TestSuite:
                 re.findall(r'<a href="#([^"]+)"', html),
                 ['id2024-review', 'chapter-one', 'id_1', 'missing', 'id7_1', 'id_2', 'id_1', 'id7_1', 'id_2', 'chapter-one', 'id2024-review', 'id7'],
             )
+
+        def test_polyglot_text_images_stay_inside_base_dir(self) -> None:
+            import os
+            import tempfile
+
+            from calibre.ebooks.txt.processor import get_images_from_polyglot_text
+
+            with tempfile.TemporaryDirectory() as tdir:
+                base = os.path.join(tdir, 'base')
+                os.makedirs(os.path.join(base, 'img'))
+                for path in (os.path.join(base, 'img', 'a.png'), os.path.join(tdir, 'outside.png')):
+                    with open(path, 'wb') as f:
+                        f.write(b'x')
+                outside = os.path.join(tdir, 'outside.png')
+                txt = f'![a](img/a.png) ![b](../outside.png) ![c](img/../../outside.png) ![d]({outside})'
+                self.assertEqual(get_images_from_polyglot_text(txt, base, 'md'), {'img/a.png'})
 
     return unittest.defaultTestLoader.loadTestsFromTestCase(TXTInputTest)
 

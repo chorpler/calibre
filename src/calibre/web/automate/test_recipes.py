@@ -23,7 +23,7 @@ from calibre.web.automate import browser as browser_module
 from calibre.web.automate import recipes
 from calibre.web.automate.bot_check import retry_bot_checks
 from calibre.web.automate.browser import Warmup
-from calibre.web.automate.test_camoufox import TEST_MAX_MOVE_TIME, TEST_TYPING_WPM, installed_camoufox
+from calibre.web.automate.test_camoucat import TEST_MAX_MOVE_TIME, TEST_TYPING_WPM, installed_camoucat
 from calibre.web.automate.test_download_deps import installed_download_deps
 
 if TYPE_CHECKING:
@@ -117,7 +117,7 @@ class Server:
     """Serves the test pages over HTTP and counts what is asked for."""
 
     def __init__(self) -> None:
-        self.dir = tempfile.mkdtemp(prefix='camoufox-recipes-test-')
+        self.dir = tempfile.mkdtemp(prefix='camoucat-recipes-test-')
         for name, data in (
             ('article.html', ARTICLE_PAGE.encode('utf-8')),
             ('pic.svg', TEST_SVG.encode('utf-8')),
@@ -229,7 +229,7 @@ class Server:
 
         self.httpd = socketserver.ThreadingTCPServer(('127.0.0.1', 0), functools.partial(Handler, directory=self.dir))
         self.httpd.daemon_threads = True
-        self.thread = threading.Thread(target=self.httpd.serve_forever, name='CamoufoxRecipeTestServer', daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, name='CamoucatRecipeTestServer', daemon=True)
         self.thread.start()
         self.base = f'http://127.0.0.1:{self.httpd.server_address[1]}/'
 
@@ -286,6 +286,10 @@ class TestRecipeBotCheck(unittest.TestCase):
         br = retry_bot_checks(FakeBrowser([403, 403]), delay=0)
         self.assertEqual(br.open('u'), 'the page at u')
         self.assertEqual(br.attempts, 3)
+        # DataDome, in front of reuters.com, serves its interstitial as a 401
+        br = retry_bot_checks(FakeBrowser([401]), delay=0)
+        self.assertEqual(br.open('u'), 'the page at u')
+        self.assertEqual(br.attempts, 2)
 
     def test_recipes_bot_check_other_errors(self) -> None:
         "An error that is not a bot check is not retried, and neither is the last one"
@@ -383,7 +387,7 @@ class TestRecipeFillField(unittest.TestCase):
     """How filling in a field copes with the browser losing a keystroke."""
 
     def test_recipes_fill_field_types_again_after_a_lost_key(self) -> None:
-        from calibre.web.automate.camoufox import InputLost, InputWedged
+        from calibre.web.automate.camoucat import InputLost, InputWedged
 
         class FakeElement:
             def __init__(self, page: FakePage) -> None:
@@ -432,7 +436,7 @@ class TestRecipeFillField(unittest.TestCase):
         self.assertEqual(page.attempts, 1)
 
 
-@unittest.skipIf(installed_camoufox() is None, 'the camoufox browser is not installed')
+@unittest.skipIf(installed_camoucat() is None, 'the camoucat browser is not installed')
 class TestRecipeBrowser(unittest.TestCase):
     """Tests that drive the real browser. Skipped unless it is already installed."""
 
@@ -446,9 +450,9 @@ class TestRecipeBrowser(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        install = installed_camoufox()
+        install = installed_camoucat()
         if install is None:
-            raise unittest.SkipTest('the camoufox browser is not installed')
+            raise unittest.SkipTest('the camoucat browser is not installed')
         cls.enterClassContext(installed_download_deps())
         # Given to every browser so that none of them installs or updates it
         cls.install = install
@@ -794,9 +798,47 @@ class TestRecipeBrowser(unittest.TestCase):
         self.assertEqual(self.server.count_for('/latin1.html'), 1)
 
 
+class TestRecipeCollection(unittest.TestCase):
+    def test_recipes_collection_records_browser_type(self) -> None:
+        "The GUI finds the recipes that need Camoucat from the recipe collection"
+        from calibre.utils.xml_parse import safe_xml_fromstring
+        from calibre.web.feeds.news import BasicNewsRecipe
+        from calibre.web.feeds.recipes.collection import serialize_collection
+
+        class Plain(BasicNewsRecipe):
+            title = 'Plain'
+
+        class Hidden(BasicNewsRecipe):
+            title = 'Hidden'
+            browser_type = 'camoucat'
+
+        root = safe_xml_fromstring(serialize_collection({'custom:1': Plain, 'custom:2': Hidden}))
+        self.assertEqual({r.get('id'): r.get('browser_type') for r in root}, {'custom:1': 'mechanize', 'custom:2': 'camoucat'})
+
+    def test_recipes_browser_type_camoufox(self) -> None:
+        "camoufox, the name of the browser before it was renamed, still means using it"
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from calibre.web.feeds.news import BasicNewsRecipe
+
+        for browser_type in ('camoucat', 'camoufox'):
+            recipe = SimpleNamespace(
+                browser_type=browser_type,
+                last_used_user_agent='ua',
+                log=lambda *a: None,
+                simultaneous_downloads=2,
+                warmup_excluded_domains=set,
+            )
+            with patch('calibre.web.automate.recipes.Browser') as browser:
+                browser.return_value = sentinel = MagicMock()
+                self.assertIs(BasicNewsRecipe.get_browser(recipe), sentinel)  # type: ignore[arg-type]
+            browser.assert_called_once()
+
+
 def find_tests() -> unittest.TestSuite:
     ans = unittest.TestSuite()
-    for cls in (TestRecipeBotCheck, TestRecipeWarmupUrls, TestRecipeSubmitFormArguments, TestRecipeFillField, TestRecipeBrowser):
+    for cls in (TestRecipeCollection, TestRecipeBotCheck, TestRecipeWarmupUrls, TestRecipeSubmitFormArguments, TestRecipeFillField, TestRecipeBrowser):
         ans.addTest(unittest.defaultTestLoader.loadTestsFromTestCase(cls))
     return ans
 

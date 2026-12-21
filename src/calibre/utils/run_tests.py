@@ -1,17 +1,21 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2016, Kovid Goyal <kovid at kovidgoyal.net>
 
+import collections
 import functools
 import importlib
 import importlib.resources
 import itertools
 import json
 import os
+import platform
 import queue
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import suppress
+from operator import itemgetter, methodcaller
 from typing import TYPE_CHECKING, NoReturn, Protocol, TextIO
 
 from calibre.constants import debug, isbsd, islinux, ismacos, iswindows
@@ -40,6 +44,9 @@ if TYPE_CHECKING:
 
 
 is_ci = os.environ.get('CI', '').lower() == 'true'
+# There is no Windows ARM64 build of the Camoucat browser, the x86_64 build
+# runs under emulation and the tests using it are too flaky on CI
+skip_camoucat_tests = is_ci and iswindows and platform.machine().lower() == 'arm64'
 
 # Below this many tests, skip worker processes and run in-process instead.
 _PARALLEL_MIN = 32
@@ -202,6 +209,7 @@ class PipeTestResult(unittest.TestResult):
       'skip' – addSkip      (+ 'msg')
       'xf'   – addExpectedFailure (+ 'msg')
       'xp'   – addUnexpectedSuccess
+      'u'    – the unit of tests the worker was sent is done (no id)
     Failing subtests are emitted as 'fail' or 'err' events, once per failing
     subtest, with the id of their parent test.
     All events except 's' carry 't' (elapsed seconds as float).
@@ -209,7 +217,7 @@ class PipeTestResult(unittest.TestResult):
 
     def __init__(self, write_fd: int) -> None:
         super().__init__()
-        self._out = open(write_fd, 'w', buffering=1, closefd=True)  # ruff: ignore[open-file-with-context-handler]
+        self._out = open(write_fd, 'w', buffering=1, closefd=True)  # ruff: ignore[open-file-without-context-manager]
         self._start: dict[str, float] = {}
         self._qapplication_reported = False
 
@@ -285,6 +293,9 @@ class PipeTestResult(unittest.TestResult):
         super().addUnexpectedSuccess(test)
         self._emit({'e': 'xp', 'id': test.id(), 't': self._elapsed(test)})
 
+    def unit_done(self) -> None:
+        self._emit({'e': 'u'})
+
     def close(self) -> None:
         self._out.close()
 
@@ -309,41 +320,97 @@ def _worker_entry(write_fd_or_handle: int) -> None:
         faulthandler.register(signal.SIGUSR1, all_threads=True)
     os.set_inheritable(write_fd, False)
     debug(False)
-    inp = sys.stdin.read()
-    test_ids = frozenset(json.loads(inp))
-    from calibre.utils.run_tests import PipeTestResult, filter_tests, find_tests, init_env
-
     init_env()
-    suite = filter_tests(find_tests(), lambda t: t.id() in test_ids)
+    tests: dict[str, unittest.TestCase] | None = None
     result = PipeTestResult(write_fd)
-    suite.run(result)
+    # The master sends units of tests to run, one per line, each after the
+    # previous one is done, and closes stdin when there are no more
+    for line in sys.stdin:
+        if not (line := line.strip()):
+            continue
+        if tests is None:
+            tests = {t.id(): t for t in itertests(find_tests())}
+        unittest.TestSuite([tests[tid] for tid in json.loads(line)]).run(result)
+        # TestSuite.run() tears down the class of the last test it ran, but does
+        # not forget it, which would make the next unit tear it down again or,
+        # if it is of the same class, not set it up again
+        result._previousTestClass = None  # ty: ignore[missing-attribute]
+        result.unit_done()
     result.close()
 
 
-def _chunk_round_robin(tests: list, num_workers: int) -> list[list]:
-    """Distribute tests evenly across workers using round-robin assignment.
+# Estimated seconds a test takes when how long it took is not known, see
+# _make_units(). Tests of classes setting max_parallel_workers do so because
+# they are expensive, so they are assumed to be slower.
+_DEFAULT_TEST_TIME = 0.1
+_DEFAULT_CAPPED_TEST_TIME = 2.0
 
-    A test class that is expensive to run in many processes at once caps how
-    many workers its own tests are spread over by setting *max_parallel_workers*
-    on itself.  Such tests are dealt out over that many workers and put at the
-    front of their chunks, so that they share whatever their class sets up once
-    per worker rather than once per test, and start straight away instead of
-    after the quick tests their worker also has to run.
+
+def _timings_path() -> str:
+    from calibre.constants import cache_dir
+
+    return os.path.join(cache_dir(), 'test-timings.json')
+
+
+def _load_timings() -> dict[str, float]:
+    """How long each test took the last time it was run by the parallel runner"""
+    try:
+        with open(_timings_path(), 'rb') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f'Ignoring the timings of earlier test runs, as they could not be read: {e}', file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: float(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, int | float)}
+
+
+def _save_timings(timings: dict[str, float]) -> None:
+    path = _timings_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(path), suffix='.tmp', delete=False) as f:
+            json.dump(timings, f, sort_keys=True)
+        os.replace(f.name, path)
+    except OSError as e:
+        print(f'Failed to save the timings of the tests, used to schedule them in later runs: {e}', file=sys.stderr)
+
+
+def _make_units(tests: list[unittest.TestCase], num_workers: int, timings: dict[str, float] | None = None) -> list[list[unittest.TestCase]]:
+    """Group tests into the units of work handed to workers, in the order they should be started.
+
+    The tests of a class form a single unit, so that what the class sets up
+    once is shared by all its tests. A class that is expensive to run in many
+    processes at once caps how many workers its tests are spread over by
+    setting *max_parallel_workers* on itself. Its tests are dealt out into
+    that many units, so no more than that many workers run them at once, the
+    slowest first, each to the unit with the least to do, so that the units
+    take about as long as each other.
+
+    Units are started longest first, so that no long unit is left to run on
+    its own at the end. How long tests take is estimated from *timings*, how
+    long they took in earlier runs.
     """
-    chunks: list[list] = [[] for _ in range(num_workers)]
-    capped, rest = [], []
-    for t in tests:
-        (capped if getattr(t, 'max_parallel_workers', 0) else rest).append(t)
-    start = 0
+    timings = timings or {}
+    units: list[tuple[float, list[unittest.TestCase]]] = []
     # The tests arrive sorted by id, so the ones from a single class are already together
-    for cls, group in itertools.groupby(capped, key=type):
-        width = max(1, min(getattr(cls, 'max_parallel_workers', 1), num_workers))
-        for i, t in enumerate(group):
-            chunks[(start + i % width) % num_workers].append(t)
-        start = (start + width) % num_workers
-    for i, t in enumerate(rest):
-        chunks[i % num_workers].append(t)
-    return [c for c in chunks if c]
+    for cls, group in itertools.groupby(tests, key=type):
+        members = list(group)
+        if width := getattr(cls, 'max_parallel_workers', 0):
+            width = max(1, min(width, num_workers, len(members)))
+            slices: list[list[unittest.TestCase]] = [[] for _ in range(width)]
+            totals = [0.0] * width
+            for estimate, t in sorted(((timings.get(t.id(), _DEFAULT_CAPPED_TEST_TIME), t) for t in members), key=itemgetter(0), reverse=True):
+                i = totals.index(min(totals))
+                slices[i].append(t)
+                totals[i] += estimate
+            units.extend((total, sorted(tests_in_slice, key=methodcaller('id'))) for total, tests_in_slice in zip(totals, slices))
+        else:
+            units.append((sum(timings.get(t.id(), _DEFAULT_TEST_TIME) for t in members), members))
+    units.sort(key=lambda u: u[0], reverse=True)
+    return [members for total, members in units]
 
 
 def _reap_worker(proc: Popen[bytes], deadline: float) -> tuple[int, bool]:
@@ -371,10 +438,10 @@ def _reap_worker(proc: Popen[bytes], deadline: float) -> tuple[int, bool]:
     return proc.wait(), True
 
 
-def _start_worker(idx: int, chunk: list, worker_cmd: list[str] | None = None) -> tuple:
+def _start_worker(idx: int, worker_cmd: list[str] | None = None) -> tuple:
     """
-    Start a subprocess worker for the given test chunk.
-    Returns (Popen, read_pipe_file).
+    Start a subprocess worker, the tests it is to run are written to its stdin, see _worker_entry().
+    Returns (Popen, read_pipe_file, output_file_path).
 
     When *worker_cmd* is provided it must be a list whose last element is the
     placeholder to which the Python code string will be appended, e.g.
@@ -397,8 +464,6 @@ def _start_worker(idx: int, chunk: list, worker_cmd: list[str] | None = None) ->
     r, w = os.pipe()
     os.set_inheritable(r, False)
     os.set_inheritable(w, True)
-
-    test_ids_json = json.dumps([t.id() for t in chunk])
 
     if iswindows:
         import msvcrt
@@ -430,9 +495,6 @@ def _start_worker(idx: int, chunk: list, worker_cmd: list[str] | None = None) ->
             close_fds=False,
             env=env,
         )
-    assert proc.stdin is not None
-    proc.stdin.write(test_ids_json.encode())
-    proc.stdin.close()
     os.close(w)
     return proc, os.fdopen(r, 'r', errors='replace'), output_tf.name
 
@@ -515,7 +577,9 @@ class TooFewTests(Exception):
 def run_parallel(suite: unittest.TestSuite, num_workers: int = 0, worker_cmd: list[str] | None = None) -> int:
     """
     Run *suite* spread across independent worker processes.
-    Each process receives a round-robin slice of the tests and streams results
+    The tests are grouped into units, see _make_units(), and each worker is
+    sent the next unit as soon as it is done with its previous one, so that
+    all workers stay busy until there are no more. Workers stream results
     back over a pipe as newline-delimited JSON.  The master prints a live status
     line and, once all workers finish, prints failures/errors and a summary.
 
@@ -541,32 +605,50 @@ def run_parallel(suite: unittest.TestSuite, num_workers: int = 0, worker_cmd: li
 
     if total < _PARALLEL_MIN or num_workers < 2:
         raise TooFewTests()
-    chunks = _chunk_round_robin(all_tests, num_workers)
+    timings = _load_timings()
+    units = collections.deque(_make_units(all_tests, num_workers, timings))
+    num_workers = min(num_workers, len(units))
 
     pipes: list = []
     workers: list[tuple] = []  # (proc, output_file)
-    for i, chunk in enumerate(chunks):
-        proc, pipe, output_file = _start_worker(i, chunk, worker_cmd=worker_cmd)
+    for i in range(num_workers):
+        proc, pipe, output_file = _start_worker(i, worker_cmd=worker_cmd)
         workers.append((proc, output_file))
         pipes.append(pipe)
 
-    ev_queue: queue.Queue[dict | None] = queue.Queue()
+    def send_next_unit(widx: int) -> None:
+        # Sends the next unit to the worker, or tells it there are no more by
+        # closing its stdin. A worker that has died cannot be sent anything,
+        # its unfinished tests are reported as lost.
+        stdin = workers[widx][0].stdin
+        assert stdin is not None
+        try:
+            if units:
+                stdin.write((json.dumps([t.id() for t in units.popleft()]) + '\n').encode())
+                stdin.flush()
+            else:
+                stdin.close()
+        except OSError:
+            pass
 
-    def _reader(pipe: TextIO) -> None:
+    ev_queue: queue.Queue[tuple[int, dict | None]] = queue.Queue()
+
+    def _reader(widx: int, pipe: TextIO) -> None:
         try:
             for line in pipe:
                 line = line.strip()
                 if line:
                     try:
-                        ev_queue.put(json.loads(line))
+                        ev_queue.put((widx, json.loads(line)))
                     except json.JSONDecodeError:
                         pass
         finally:
             pipe.close()
-        ev_queue.put(None)  # sentinel: this worker's pipe is exhausted
+        ev_queue.put((widx, None))  # sentinel: this worker's pipe is exhausted
 
-    for pipe in pipes:
-        threading.Thread(target=_reader, args=(pipe,), daemon=True).start()
+    for i, pipe in enumerate(pipes):
+        threading.Thread(target=_reader, args=(i, pipe), daemon=True).start()
+        send_next_unit(i)
 
     failures: list[tuple[str, str]] = []
     errors: list[tuple[str, str]] = []
@@ -581,18 +663,24 @@ def run_parallel(suite: unittest.TestSuite, num_workers: int = 0, worker_cmd: li
 
     while done_workers < len(pipes):
         try:
-            event = ev_queue.get(timeout=0.25)
+            widx, event = ev_queue.get(timeout=0.25)
         except queue.Empty:
             _print_status(completed, total, start_time, len(failures) + len(errors) + len(unexpected_successes))
             continue
 
         if event is None:
+            # The worker has exited, any tests of the unit it was running are
+            # reported as lost below, the remaining units go to other workers
             done_workers += 1
+            with suppress(OSError):
+                workers[widx][0].stdin.close()
         else:
             e = event.get('e')
             tid = event.get('id', '')
             t = float(event.get('t', 0.0))
-            if e != 's':  # skip start events, they carry no result
+            if e == 'u':
+                send_next_unit(widx)
+            elif e != 's':  # skip start events, they carry no result
                 if tid not in times:  # a test with failing subtests reports once per failure
                     completed += 1
                 times[tid] = t
@@ -642,6 +730,7 @@ def run_parallel(suite: unittest.TestSuite, num_workers: int = 0, worker_cmd: li
         print()
 
     elapsed = monotonic() - start_time
+    _save_timings(timings | times)
     lost_ids = [t.id() for t in all_tests if t.id() not in times]
     _print_summary(failures, errors, skips, ok_count, xfail_count, unexpected_successes, times, total, elapsed, lost_ids)
     return 1 if len(failures) + len(errors) + len(unexpected_successes) + len(lost_ids) + hung_workers else 0
@@ -779,6 +868,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.docx.writer.utils import test_convert_color
 
         a(test_convert_color(return_tests=True))
+        from calibre.ebooks.docx.images import test_linked_images
+
+        a(test_linked_images(return_tests=True))
         from calibre.ebooks.docx.writer.tests import find_tests
 
         a(find_tests())
@@ -803,12 +895,13 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.web.automate.test_download_deps import find_tests
 
         a(find_tests())
-        from calibre.web.automate.test_camoufox import find_tests
+        if not skip_camoucat_tests:
+            from calibre.web.automate.test_camoucat import find_tests
 
-        a(find_tests())
-        from calibre.web.automate.test_recipes import find_tests
+            a(find_tests())
+            from calibre.web.automate.test_recipes import find_tests
 
-        a(find_tests())
+            a(find_tests())
         from calibre.web.automate.test_metadata import find_tests
 
         a(find_tests())
@@ -824,6 +917,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.mobi.writer2.resources import find_tests
 
         a(find_tests())
+        from calibre.ebooks.chm.tests import find_tests
+
+        a(find_tests())
         from calibre.ebooks.mobi.utils import find_tests
 
         a(find_tests())
@@ -833,10 +929,16 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.mobi.reader.markup import find_tests
 
         a(find_tests())
+        from calibre.ebooks.mobi.reader.mobi6 import find_tests
+
+        a(find_tests())
         from calibre.ebooks.mobi.langcodes import find_tests
 
         a(find_tests())
         from calibre.ebooks.conversion.plugins.archive_input import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.conversion.plugins.comic_input import find_tests
 
         a(find_tests())
         from calibre.ebooks.conversion.plugins.txt_input import find_tests
@@ -845,10 +947,34 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.conversion.plugins.fb2_input import find_tests
 
         a(find_tests())
+        from calibre.ebooks.conversion.plugins.html_output import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.conversion.plugins.epub_output import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.htmlz.oeb2html import find_tests
+
+        a(find_tests())
         from calibre.ebooks.txt.txtml import find_tests
 
         a(find_tests())
+        from calibre.ebooks.fb2.fb2ml import find_tests
+
+        a(find_tests())
         from calibre.ebooks.oeb.transforms.structure import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.oeb.transforms.rescale import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.oeb.transforms.metadata import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.oeb.transforms.jacket import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.rb.writer import find_tests
 
         a(find_tests())
         from calibre.ebooks.rtf.rtfml import find_tests
@@ -858,6 +984,12 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
 
         a(find_tests())
         from calibre.ebooks.metadata.rtf import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.metadata.mobi import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.metadata.extz import find_tests
 
         a(find_tests())
         from calibre.ebooks.metadata.html import find_tests
@@ -884,6 +1016,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.utils.xml_parse import find_tests
 
         a(find_tests())
+        from calibre.utils.themed_icons import find_tests
+
+        a(find_tests())
         from calibre.gui2.viewer.annotations import find_tests
 
         a(find_tests())
@@ -893,10 +1028,28 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.gui2.viewer.search import find_tests
 
         a(find_tests())
+        from calibre.gui2.viewer.page_flip import find_tests
+
+        a(find_tests())
         from calibre.gui2.library.test_annotations import find_tests
 
         a(find_tests())
+        from calibre.gui2.library.book_look import find_tests
+
+        a(find_tests())
+        from calibre.gui2.library.alternate_views import find_tests
+
+        a(find_tests())
+        from calibre.gui2.wizard.test_devices import find_tests
+
+        a(find_tests())
         from calibre.gui2.tweak_book.test_undo import find_tests
+
+        a(find_tests())
+        from calibre.gui2.tweak_book.text_search import find_tests
+
+        a(find_tests())
+        from calibre.gui2.tweak_book.diff.whitespace import find_tests
 
         a(find_tests())
         from calibre.gui2.tweak_book.editor.syntax.css import find_tests
@@ -911,6 +1064,12 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.gui2.auto_add import find_tests
 
         a(find_tests())
+        from calibre.gui2.add import find_tests
+
+        a(find_tests())
+        from calibre.gui2.ui import find_tests
+
+        a(find_tests())
         from calibre.ebooks.html_entities import find_tests
 
         a(find_tests())
@@ -921,6 +1080,18 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
 
         a(find_tests())
         from calibre.ebooks.pdf.pdftohtml_test import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.pdf.page_images_test import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.covers_test import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.djvu.render_test import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.djvu.djvu_test import find_tests
 
         a(find_tests())
         from calibre.spell.dictionary import find_tests
@@ -977,6 +1148,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.metadata.test_author_sort import find_tests
 
         a(find_tests())
+        from calibre.ebooks.metadata.sources.cli_test import find_tests
+
+        a(find_tests())
         from calibre.ebooks.metadata.tag_mapper import find_tests
 
         a(find_tests())
@@ -995,6 +1169,15 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.utils.localization_test import find_tests
 
         a(find_tests())
+        from calibre.utils.formatter_functions_test import find_tests
+
+        a(find_tests())
+        from calibre.web.feeds.test_news import find_tests
+
+        a(find_tests())
+        from calibre.web.fetch.test_simple import find_tests
+
+        a(find_tests())
         from calibre.utils.html2text import find_tests
 
         a(find_tests())
@@ -1005,6 +1188,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
 
         a(find_tests())
         from calibre.ebooks.compression.palmdoc import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.compression.tcr import find_tests
 
         a(find_tests())
         from calibre.gui2.viewer.convert_book import find_tests
@@ -1025,6 +1211,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.devices.usbms.test_driver import find_tests
 
         a(find_tests())
+        from calibre.devices.mtp.test_driver import find_tests
+
+        a(find_tests())
         from calibre.utils.safe_atexit import find_tests
 
         a(find_tests())
@@ -1032,6 +1221,12 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
 
         a(find_tests())
         from calibre.gui2.geometry import find_tests
+
+        a(find_tests())
+        from calibre.gui2.dialogs.disabled_confirmations import find_tests
+
+        a(find_tests())
+        from calibre.gui2.dialogs.bulk_search_replace import find_tests
 
         a(find_tests())
         if iswindows:

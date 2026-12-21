@@ -785,6 +785,16 @@ class Style:
             answ = (float(width) / height) * ansh
         elif h == 'auto' and w != 'auto':
             ansh = (float(height) / width) * answ
+        elif w != 'auto' and h != 'auto' and width > 0 and height > 0 and answ > 0 and ansh > 0:
+            fit = self._style.get('object-fit')
+            if fit in ('contain', 'scale-down'):
+                # The image is scaled to fit inside the box, preserving its aspect ratio
+                scale = min(answ / width, ansh / height)
+                if fit == 'scale-down':
+                    natural_width = self._unit_convert(f'{width}px')
+                    if isinstance(natural_width, (int, float)):
+                        scale = min(scale, natural_width / width)
+                answ, ansh = width * scale, height * scale
         return answ, ansh
 
     @property
@@ -898,6 +908,12 @@ class Style:
         """For docx output where tags are not nested, we cannot directly
         simulate the HTML vertical-align rendering model. Instead use the
         approximation of considering the first non-default vertical-align"""
+        display = self['display']
+        if not isinstance(display, str) or 'inline' not in display:
+            # vertical-align only applies to inline level elements (for
+            # table cells it controls the alignment of the cell contents, not
+            # of the text), so it has no effect on the text of block elements
+            return None
         val = self['vertical-align']
         if val != 'baseline':
             raw_val = cast('str', self._get('vertical-align'))  # DEFAULTS['vertical-align'] is a str

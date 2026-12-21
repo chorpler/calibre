@@ -17,7 +17,7 @@ from calibre.constants import iswindows
 from calibre.ebooks.chardet import strip_encoding_declarations
 from calibre.ebooks.metadata import fmt_sidx, rating_to_stars
 from calibre.ebooks.metadata.sources.identify import urls_from_identifiers
-from calibre.ebooks.oeb.base import XHTML, XHTML_NS, OEBBook, XPath, urldefrag, urlnormalize, xml2text
+from calibre.ebooks.oeb.base import XHTML, XHTML_NS, OEBBook, XPath, extract, urldefrag, urlnormalize, xml2text
 from calibre.library.comments import comments_to_html, markdown
 from calibre.utils.config import tweaks
 from calibre.utils.date import as_local_time, format_date, is_date_undefined
@@ -26,6 +26,7 @@ from calibre.utils.localization import _, ngettext
 from calibre.utils.resources import get_path as P
 
 if TYPE_CHECKING:
+    import unittest
     from collections.abc import Iterable, Iterator, Mapping, Sequence
     from optparse import Values
 
@@ -53,6 +54,23 @@ class Base:
     opts: Values | OptionValues
     log: Log
 
+    def image_for(self, item: Manifest.Item, img: _Element) -> Manifest.Item | None:
+        src = img.get('src')
+        if not src:
+            return None
+        href = item.abshref(src)
+        image = self.oeb.manifest.hrefs.get(href)
+        if image is None:
+            image = self.oeb.manifest.hrefs.get(urlnormalize(href))
+        return image
+
+    def is_image_used(self, image: Manifest.Item) -> bool:
+        for item in self.oeb.spine:
+            root = item.data
+            if isinstance(root, etree._Element) and any(self.image_for(item, img) is image for img in XPath('//h:img[@src]')(root)):
+                return True
+        return False
+
     def remove_images(self, item: Manifest.Item, limit: int = 1) -> int:
         path = XPath('//h:img[@src]')
         removed = 0
@@ -61,15 +79,12 @@ class Base:
         for img in path(root):
             if removed >= limit:
                 break
-            href = item.abshref(img.get('src'))
-            image = self.oeb.manifest.hrefs.get(href)
-            if image is None:
-                href = urlnormalize(href)
-                image = self.oeb.manifest.hrefs.get(href)
+            image = self.image_for(item, img)
             if image is not None:
-                self.oeb.manifest.remove(image)
-                self.oeb.guide.remove_by_href(href)
-                img.getparent().remove(img)
+                extract(img)  # preserves the tail text
+                if not self.is_image_used(image):
+                    self.oeb.manifest.remove(image)
+                    self.oeb.guide.remove_by_href(image.href)
                 removed += 1
         return removed
 
@@ -119,6 +134,12 @@ class Jacket(Base):
     book.
     """
 
+    def __init__(self, allow_local_images: bool = True) -> None:
+        # When False, images referenced via file:// URLs in the metadata are
+        # not embedded, used when the metadata comes from untrusted users,
+        # for example, conversions started via the content server.
+        self.allow_local_images = allow_local_images
+
     def insert_metadata(self, mi: Metadata) -> None:
         self.log('Inserting metadata into book...')
 
@@ -158,6 +179,10 @@ class Jacket(Base):
         self.oeb.spine.insert(0, jacket, True)
         self.oeb.inserted_metadata_jacket = jacket
         for img, path in referenced_images(root):
+            if not self.allow_local_images:
+                self.oeb.log.warn(f'Not embedding referenced local image {path} into jacket as local images are not allowed')
+                extract(img)
+                continue
             self.oeb.log(f'Embedding referenced image {path} into jacket')
             ext = path.rpartition('.')[-1].lower()
             item_id, href = self.oeb.manifest.generate('jacket_image', 'jacket_img.' + ext)
@@ -516,13 +541,109 @@ def linearize_jacket(oeb: OEBBook) -> None:
             break
 
 
-def referenced_images(root: _Element) -> Iterator[tuple[_Element, str]]:
+def is_local_raster_image(path: str) -> bool:
+    "Return True iff path is a regular file whose contents are a raster image"
+    from calibre.utils.imghdr import what
 
+    if not os.path.isfile(path):
+        return False
+    try:
+        fmt = what(path)
+    except OSError:
+        return False
+    return fmt not in (None, 'svg')
+
+
+def referenced_images(root: _Element) -> Iterator[tuple[_Element, str]]:
+    # The comments can contain references to local images, see the comments
+    # editor. Only embed actual raster images, to prevent comments set by
+    # untrusted users (for example via the content server) from leaking
+    # arbitrary files into converted books.
     for img in XPath('//h:img[@src]')(root):
         src = img.get('src')
         if src.startswith('file://'):
             path = src[7:]
             if iswindows and path.startswith('/'):
                 path = path[1:]
-            if os.path.exists(path):
+            if is_local_raster_image(path):
                 yield img, path
+
+
+def find_tests() -> unittest.TestSuite:
+    import unittest
+    from optparse import Values
+
+    from calibre.ebooks.metadata.book.base import Metadata
+    from calibre.ebooks.oeb.base import XHTML_MIME
+
+    class JacketTest(unittest.TestCase):
+        def test_remove_first_image(self) -> None:
+            from calibre.utils.logging import default_log
+
+            oeb = OEBBook(default_log)
+            for name in ('first.png', 'other.png'):
+                oeb.manifest.add(name, name, 'image/png', data=b'x')
+            bodies = (
+                '<p>a<img src="first.png"/>tail<img src="other.png"/></p><p><img src="first.png" alt="2"/></p>',
+                '<p><img src="other.png"/></p>',
+            )
+            for i, body in enumerate(bodies):
+                html = f'<html xmlns="{XHTML_NS}"><head><title>t</title></head><body>{body}</body></html>'
+                oeb.spine.add(oeb.manifest.add(f'i{i}', f'd{i}.html', XHTML_MIME, data=html))
+
+            def remove_first() -> None:
+                RemoveFirstImage()(oeb, Values({'remove_first_image': True}), Metadata(None))
+
+            remove_first()
+            root = oeb.spine[0].data
+            assert isinstance(root, etree._Element)
+            self.assertEqual(xml2text(XPath('//h:body')(root)[0]).strip(), 'atail')
+            self.assertEqual([x.get('src') for x in XPath('//h:img')(root)], ['other.png', 'first.png'])
+            self.assertIn('first.png', oeb.manifest.hrefs)
+            remove_first()
+            remove_first()
+            self.assertNotIn('first.png', oeb.manifest.hrefs)
+            self.assertIn('other.png', oeb.manifest.hrefs)
+
+        def test_local_images_in_comments(self) -> None:
+            import io
+            import tempfile
+
+            from PIL import Image
+
+            from calibre.customize.ui import output_profiles
+            from calibre.utils.logging import DevNull
+
+            profile = next(iter(output_profiles()))
+            with tempfile.TemporaryDirectory() as tdir:
+                img_path = os.path.join(tdir, 'local.png')
+                buf = io.BytesIO()
+                Image.new('RGB', (2, 2)).save(buf, 'PNG')
+                with open(img_path, 'wb') as f:
+                    f.write(buf.getvalue())
+                not_image = os.path.join(tdir, 'secret.png')
+                with open(not_image, 'wb') as f:
+                    f.write(b'not an image')
+                prefix = 'file:///' if iswindows else 'file://'
+
+                def jacket_images(allow_local_images: bool) -> tuple[list[str], list[str]]:
+                    oeb = OEBBook(DevNull())
+                    html = f'<html xmlns="{XHTML_NS}"><head><title>t</title></head><body><p>x</p></body></html>'
+                    oeb.spine.add(oeb.manifest.add('i0', 'd0.html', XHTML_MIME, data=html))
+                    mi = Metadata('title')
+                    mi.comments = f'<p>c<img src="{prefix}{img_path}"/><img src="{prefix}{not_image}"/></p>'
+                    opts = Values({'insert_metadata': True, 'output_profile': profile, 'smarten_punctuation': False})
+                    Jacket(allow_local_images=allow_local_images)(oeb, opts, mi)
+                    root = oeb.spine[0].data
+                    assert isinstance(root, etree._Element)
+                    srcs = [x.get('src') for x in XPath('//h:img')(root)]
+                    return srcs, [x.href for x in oeb.manifest if x.href.startswith('jacket_img')]
+
+                srcs, hrefs = jacket_images(True)
+                self.assertEqual(hrefs, ['jacket_img.png'])
+                self.assertEqual(srcs, ['jacket_img.png', prefix + not_image])
+                srcs, hrefs = jacket_images(False)
+                self.assertEqual(hrefs, [])
+                self.assertEqual(srcs, [prefix + not_image])
+
+    return unittest.defaultTestLoader.loadTestsFromTestCase(JacketTest)

@@ -8,6 +8,8 @@ import os
 import re
 from typing import TYPE_CHECKING
 
+import regex
+
 from calibre import prepare_string_for_xml
 from calibre.ebooks.conversion.preprocess import DocAnalysis
 from calibre.ebooks.metadata.opf2 import OPFCreator
@@ -237,9 +239,24 @@ def separate_paragraphs_single_line(txt: str) -> str:
     return txt
 
 
+# Regex character class contents: a single one of these characters (em quad,
+# em space and ideographic space) at the start of a line is a paragraph indent
+WIDE_INDENT_CHARS = r'\u2001\u2003\u3000'
+
+# Lines starting with a print paragraph indent. ASCII indents keep their
+# historical behavior and match even on whitespace-only lines. Unicode
+# horizontal whitespace (\h) must be followed by text, so that lines
+# containing only Unicode spaces do not start a paragraph. \x1c-\x1f are
+# excluded explicitly as they are line separators for str.isspace() but not
+# for regex's \s.
+print_indent_pat = regex.compile(rf'''(?mx) ^ (?=
+      (?: \t | [ ]{{2}} ) .
+    | (?: [{WIDE_INDENT_CHARS}] | \h{{2}} ) \h* [^\s\x1c-\x1f]
+)''')
+
+
 def separate_paragraphs_print_formatted(txt: str) -> str:
-    txt = re.sub(r'(?miu)^(?P<indent>\t+|[ ]{2,})(?=.)', lambda mo: '\n{}'.format(mo.group('indent')), txt)
-    return txt
+    return print_indent_pat.sub('\n', txt)
 
 
 def separate_hard_scene_breaks(txt: str) -> str:
@@ -253,7 +270,17 @@ def separate_hard_scene_breaks(txt: str) -> str:
     return txt
 
 
+# CJK characters (Han, kana, CJK symbols and fullwidth forms) and the general
+# punctuation used with them in CJK text. Wrapped CJK lines must be joined
+# without a space, provided at least one side of the line break is a CJK
+# character rather than shared punctuation.
+_cjk = r'\p{Han}\u3000-\u30ff\uff00-\uffef'
+_cjk_punct = r'\u2014\u2026\u2018\u2019\u201c\u201d'
+cjk_line_break_pat = regex.compile(rf'(?<=[{_cjk}])\n(?=[{_cjk}{_cjk_punct}])|(?<=[{_cjk_punct}])\n(?=[{_cjk}])')
+
+
 def block_to_single_line(txt: str) -> str:
+    txt = cjk_line_break_pat.sub('', txt)
     txt = re.sub(r'(?<=.)\n(?=.)', ' ', txt)
     return txt
 
@@ -262,6 +289,9 @@ def preserve_spaces(txt: str) -> str:
     """
     Replaces spaces multiple spaces with &nbsp; entities.
     """
+    # At the start of a line a leading normal space would be collapsed, so
+    # replace the entire run there
+    txt = re.sub(r'(?m)^[ ]{2,}', lambda mo: '&nbsp;' * len(mo.group()), txt)
     txt = re.sub(r'(?P<space>[ ]{2,})', lambda mo: ' ' + ('&nbsp;' * (len(mo.group('space')) - 1)), txt)
     txt = txt.replace('\t', '&nbsp;&nbsp;&nbsp;&nbsp;')
     return txt
@@ -271,7 +301,7 @@ def remove_indents(txt: str) -> str:
     """
     Remove whitespace at the beginning of each line.
     """
-    return re.sub(r'^[\r\t\f\v ]+', '', txt, flags=re.MULTILINE)
+    return regex.sub(r'(?m)^[\h\f\v]+', '', txt)
 
 
 def opf_writer(path: str, opf_name: str, manifest: Iterable[tuple[str, str | None]], spine: Iterable[str], mi: Metadata) -> None:
@@ -320,7 +350,7 @@ def detect_paragraph_type(txt: str) -> str:
 
     block: Paragraphs are separated by a blank line.
     single: Each line is a paragraph.
-    print: Each paragraph starts with a 2+ spaces or a tab
+    print: Each paragraph starts with a 2+ spaces, a tab or a wide space
            and ends when a new paragraph is reached.
     unformatted: most lines have hard line breaks, few/no blank lines or indents
 
@@ -336,7 +366,7 @@ def detect_paragraph_type(txt: str) -> str:
 
     if hardbreaks:
         # Determine print percentage
-        tab_line_count = len(re.findall(r'(?mu)^(\t|\s{2,}).+$', txt))
+        tab_line_count = len(re.findall(rf'(?mu)^(\t|[{WIDE_INDENT_CHARS}]|\s{{2,}}).+$', txt))
         print_percent = tab_line_count / float(txt_line_count)
 
         # Determine block percentage
@@ -414,7 +444,21 @@ def get_images_from_polyglot_text(txt: str, base_dir: str = '', file_ext: str = 
     images = set()
 
     def check_path(path: str) -> None:
-        if path and not os.path.isabs(path) and guess_type(path)[0] in OEB_IMAGES and os.path.exists(os.path.join(base_dir, path)):
+        from calibre.utils.filenames import is_existing_subpath, path_from_root
+
+        if not path or guess_type(path)[0] not in OEB_IMAGES:
+            return
+        # Only allow images inside base_dir, to prevent malicious text files
+        # from reading arbitrary files
+        try:
+            fullpath = path_from_root(base_dir, path)
+        except ValueError:
+            return
+        # The caller reads the image from os.path.join(base_dir, path) so
+        # ensure that is the same file that was checked
+        if fullpath != os.path.abspath(os.path.join(base_dir, path)):
+            return
+        if os.path.isfile(fullpath) and is_existing_subpath(fullpath, base_dir):
             images.add(path)
 
     if file_ext in ('txt', 'text', 'textile'):

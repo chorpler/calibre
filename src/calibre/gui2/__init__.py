@@ -94,12 +94,8 @@ from calibre.utils.resources import get_image_path as I
 from calibre.utils.resources import get_path as P
 from calibre.utils.resources import user_dir
 from calibre_extensions import avif as _avif_plugin  # ruff: ignore[unused-import]  registers the AVIF image format with Qt
+from calibre_extensions import jxl as _jxl_plugin  # ruff: ignore[unused-import]  registers the JPEG-XL image format with Qt
 from calibre_extensions.progress_indicator import icon_from_name, icon_from_paths, set_icon_theme
-
-try:
-    from calibre_extensions import jxl as _jxl_plugin  # ruff: ignore[unused-import]  registers the JPEG-XL image format with Qt
-except ImportError:
-    pass  # for people running from source
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
@@ -595,6 +591,8 @@ def create_defs() -> None:
     defs['cover_grid_show_title'] = False
     defs['cover_grid_text_flush_bottom'] = False
     defs['cover_corner_radius'] = 0
+    defs['cover_grid_book_look'] = False
+    defs['cover_grid_book_look_shadow'] = 50
     defs['cover_corner_radius_unit'] = 'px'
     defs['show_vl_tabs'] = False
     defs['vl_tabs_closable'] = True
@@ -1025,8 +1023,11 @@ def question_dialog(
         raise Aborted()
 
     if skip_dialog_name is not None and not d.toggle_checkbox.isChecked():
+        from calibre.gui2.dialogs.disabled_confirmations import PromptKind, remember_disabled_confirmation
+
         auto_skip.add(skip_dialog_name)
         prefs.set('questions_to_auto_skip', list(auto_skip))
+        remember_disabled_confirmation(prefs, PromptKind.question, skip_dialog_name, title, msg)
 
     return ret
 
@@ -1357,6 +1358,20 @@ def choose_files_and_remember_all_files(
                 break
         dynamic.set(pref_name, used_all_files)
     return paths
+
+
+def themed_icon_from_path(path: str) -> QIcon:
+    """
+    Return an icon for the image file at path that automatically switches
+    between the light and dark theme variants of the file, if they exist. See
+    :mod:`calibre.utils.themed_icons` for how variants are named.
+    """
+    from calibre.utils.themed_icons import themed_icon_paths
+
+    t = themed_icon_paths(path)
+    if t.is_themed:
+        return icon_from_paths(t.base, t.light, t.dark)
+    return QIcon(t.primary or path)
 
 
 def is_dark_theme() -> bool:

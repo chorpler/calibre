@@ -148,26 +148,31 @@ raw_options = (
     _('Maximum number of books in OPDS feeds'),
     'max_opds_items',
     30,
-    _('The maximum number of books that the server will return in a single OPDS acquisition feed.'),
+    _(
+        'The maximum number of books that the server will return in a single OPDS acquisition feed.'
+        ' This also limits the number of entries, such as authors, tags or first letter groups, in a single page of category feeds.'
+    ),
     _('Maximum number of ungrouped items in OPDS feeds'),
     'max_opds_ungrouped_items',
     100,
-    _('Group items in categories such as author/tags by first letter when there are more than this number of items. Set to zero to disable.'),
+    _('Group items in categories such as author/tags by first letter when there are more than this number of items. Set to zero to disable grouping.'),
     _('The interface on which to listen for connections'),
     'listen_on',
     None,
     _(
         'The default is to listen on all available IPv6 and IPv4 interfaces. You can change this to, for'
-        ' example, "127.0.0.1" to only listen for IPv4 connections from the local machine, or'
-        ' to "0.0.0.0" to listen to all incoming IPv4 connections.'
+        ' example, 127.0.0.1 to only listen for IPv4 connections from the local machine, or'
+        ' to 0.0.0.0 to listen to all incoming IPv4 connections. Enter the address without quotes.'
     ),
     _('Fallback to auto-detected interface'),
     'fallback_to_detected_interface',
-    True,
+    False,
     _(
         'If for some reason the server is unable to bind to the interface specified in'
         ' the listen_on option, then it will try to detect an interface that connects'
-        ' to the outside world and bind to that.'
+        ' to the outside world and bind to that. Note that this can expose the server on'
+        ' interfaces you did not intend, for example, when you set listen_on to 127.0.0.1'
+        ' to restrict access to the local machine. Has no effect when listen_on is not set.'
     ),
     _('Zero copy file transfers for increased performance'),
     'use_sendfile',
@@ -252,7 +257,7 @@ raw_options = (
     None,
     _(
         'Comma separated list of user-defined metadata fields that will not be displayed by the Content server in the /opds and /mobile views. For example: {}'
-    ).format('my_rating,my_tags'),
+    ).format('#my_rating,#my_tags'),
     _('Restrict displayed user-defined fields'),
     'displayed_fields',
     None,
@@ -260,7 +265,7 @@ raw_options = (
         'Comma separated list of user-defined metadata fields that will be displayed'
         ' by the Content server in the /opds and /mobile views. If you specify this'
         ' option, any fields not in this list will not be displayed. For example: {}'
-    ).format('my_rating,my_tags'),
+    ).format('#my_rating,#my_tags'),
     _('Choose the default book list mode'),
     'book_list_mode',
     Choices('cover_grid', 'details_list', 'custom_list'),
@@ -332,6 +337,52 @@ class Options:
     def __init__(self, **kwargs: Unpack[OptionsKwargs]) -> None:
         for opt in options.values():
             setattr(self, opt.name, kwargs.get(opt.name, opt.default))
+        self.listen_on = normalize_listen_on(self.listen_on)
+
+
+def normalize_listen_on(val: str | None) -> str | None:
+    """
+    Remove surrounding whitespace and quotes from the listen_on value. Users
+    sometimes enter the address in quotes, as in the option's documentation,
+    which would otherwise cause binding to fail.
+    """
+    if not val:
+        return None
+    val = val.strip()
+    while len(val) > 1 and val[0] == val[-1] and val[0] in '"\'':
+        val = val[1:-1].strip()
+    return val or None
+
+
+def validate_listen_on(val: str | None) -> str | None:
+    """
+    Check that val is something the server can bind to. Returns None if it is
+    valid, otherwise an error message suitable for showing to the user. Can
+    block while resolving host names.
+    """
+    import ipaddress
+    import re
+    import socket
+
+    val = normalize_listen_on(val)
+    if not val:
+        return None
+    try:
+        ipaddress.ip_address(val)
+    except ValueError:
+        pass
+    else:
+        return None
+    # Check the syntax before resolving, as resolving names containing
+    # characters not allowed in host names can take a long time to fail
+    label = r'[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?'
+    if len(val) > 253 or re.fullmatch(rf'{label}(?:\.{label})*\.?', val) is None:
+        return _('{0} is not a valid IP address or host name').format(val)
+    try:
+        socket.getaddrinfo(val, None, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+    except (OSError, UnicodeError) as err:
+        return _('{0} is not a valid IP address or host name, with error: {1}').format(val, err)
+    return None
 
 
 def opt_to_cli_help(opt: Option) -> str:

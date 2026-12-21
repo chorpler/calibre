@@ -16,8 +16,11 @@ from calibre.ptempfile import PersistentTemporaryDirectory
 from calibre.utils.localization import _
 
 if TYPE_CHECKING:
+    import unittest
     from optparse import Values
 
+    from calibre.ebooks.metadata.book.base import Metadata
+    from calibre.ebooks.metadata.toc import TOC
     from calibre.utils.logging import Log
 
 
@@ -56,11 +59,19 @@ class ComicInput(InputFormatPlugin):
             recommended_value=False,
             help=_('Disable trimming of comic pages. For some comics, trimming might remove content as well as borders.'),
         ),
-        OptionRecommendation(name='landscape', recommended_value=False, help=_("Don't split landscape images into two portrait images")),
+        OptionRecommendation(
+            name='landscape',
+            recommended_value=False,
+            help=_("Don't split landscape images into two portrait images. Instead, rotate them 90 degrees counterclockwise."),
+        ),
         OptionRecommendation(
             name='wide',
             recommended_value=False,
-            help=_('Keep aspect ratio and scale image using screen height as image width for viewing in landscape mode.'),
+            help=_(
+                'Keep aspect ratio and scale image using screen height as image width for viewing in landscape mode.'
+                ' Note that 25 pixels are added to the screen height when calculating the image width, to'
+                ' account for the status bar on some devices. Ignored if --keep-aspect-ratio is also set.'
+            ),
         ),
         OptionRecommendation(
             name='right2left',
@@ -75,7 +86,10 @@ class ComicInput(InputFormatPlugin):
         OptionRecommendation(
             name='no_sort',
             recommended_value=False,
-            help=_("Don't sort the files found in the comic alphabetically by name. Instead use the order they were added to the comic."),
+            help=_(
+                "Don't sort the files found in the comic alphabetically by name. Instead sort them by"
+                ' their modification time as stored in the comic archive, oldest first.'
+            ),
         ),
         OptionRecommendation(
             name='output_format',
@@ -99,7 +113,8 @@ class ComicInput(InputFormatPlugin):
             help=_(
                 'Specify the image size as width x height pixels, for example: 123x321. Normally,'
                 ' an image size is automatically calculated from the output '
-                'profile, this option overrides it.'
+                'profile, this option overrides it. Note that images are not resized'
+                ' if either dimension of the resized image would be 3000 pixels or larger.'
             ),
         ),
         OptionRecommendation(
@@ -126,6 +141,19 @@ class ComicInput(InputFormatPlugin):
         ('linearize_tables', False, OptionRecommendation.HIGH),
     }
 
+    def resolve_collection_path(self, tdir: str, name: str) -> str | None:
+        """Return the path to the file name from comics.txt in the extracted collection at tdir, or None if it is outside tdir"""
+        from calibre.utils.filenames import is_path_inside, path_from_root
+
+        try:
+            fname = path_from_root(tdir, name)
+        except ValueError:
+            return None
+        # Guard against symlinks pointing outside the collection
+        if os.path.lexists(fname) and not is_path_inside(os.path.realpath(tdir), os.path.realpath(fname)):
+            return None
+        return fname
+
     def get_comics_from_collection(self, stream: IO[bytes]) -> list[list[str]]:
         from calibre.libunzip import extract as zipextract
 
@@ -149,21 +177,39 @@ class ComicInput(InputFormatPlugin):
                 line = line.strip()
                 if not line:
                     continue
-                fname, title = line.partition(':')[0], line.partition(':')[-1]
-                fname = fname.replace('#', '_')
-                fname = os.path.join(tdir, *fname.split('/'))
+                name, title = line.partition(':')[0], line.partition(':')[-1]
+                fname = self.resolve_collection_path(tdir, name)
+                if fname is None or not os.access(fname, os.R_OK):
+                    # For backwards compatibility, also accept names with # replaced by _
+                    fname = self.resolve_collection_path(tdir, name.replace('#', '_'))
+                if fname is None:
+                    self.log.warning(f'The comic {name} listed in comics.txt is not inside the collection, ignoring it')
+                    continue
                 if not title:
                     title = os.path.basename(fname).rpartition('.')[0]
                 if os.access(fname, os.R_OK):
                     comics.append([title, fname])
+                else:
+                    self.log.warning(f'The comic {name} listed in comics.txt was not found in the collection, ignoring it')
         if not comics:
             raise ValueError(f'{stream.name} has no comics')
         return comics
 
-    def get_pages(self, comic: str, tdir2: str) -> list[str]:
-        from calibre.ebooks.comic.input import extract_comic, find_pages, process_pages
+    def extract_pages(self, comic: str) -> str:
+        """Extract the images of the pages of the comic into a new temporary directory and return its path"""
+        from calibre.ebooks.comic.input import extract_comic
 
-        tdir = extract_comic(comic)
+        return extract_comic(comic)
+
+    def read_metadata(self, stream: IO[bytes]) -> Metadata:
+        from calibre.ebooks.metadata import MetaInformation
+
+        return MetaInformation(os.path.basename(stream.name).rpartition('.')[0], [_('Unknown')])
+
+    def get_pages(self, comic: str, tdir2: str) -> list[str]:
+        from calibre.ebooks.comic.input import find_pages, process_pages
+
+        tdir = self.extract_pages(comic)
         new_pages = find_pages(tdir, sort_on_mtime=self.opts.no_sort, verbose=self.opts.verbose)
         thumbnail = None
         if not new_pages:
@@ -191,7 +237,6 @@ class ComicInput(InputFormatPlugin):
         return self._images
 
     def convert(self, stream: IO[bytes], options: Values, file_ext: str, log: Log, accelerators: dict[str, str]) -> str:
-        from calibre.ebooks.metadata import MetaInformation
         from calibre.ebooks.metadata.opf2 import OPFCreator
         from calibre.ebooks.metadata.toc import TOC
 
@@ -201,6 +246,7 @@ class ComicInput(InputFormatPlugin):
             comics_ = self.get_comics_from_collection(stream)
         else:
             comics_ = [['Comic', os.path.abspath(stream.name)]]
+        mi = self.read_metadata(stream)
         stream.close()
         comics = []
         num_pages_per_comic = []
@@ -223,7 +269,6 @@ class ComicInput(InputFormatPlugin):
         if not comics:
             raise ValueError(f'No comic pages found in {stream.name}')
 
-        mi = MetaInformation(os.path.basename(stream.name).rpartition('.')[0], [_('Unknown')])
         opf = OPFCreator(os.getcwd(), mi)
         entries = []
 
@@ -257,12 +302,10 @@ class ComicInput(InputFormatPlugin):
             wrappers = comics[0][2]
             if self.for_viewer:
                 wrapper_page_href = href(wrappers[0])
-                for i in range(num_pages_per_comic[0]):
-                    toc.add_item(f'{wrapper_page_href}#page_{i + 1}', None, _('Page') + f' {i + 1}', play_order=i)
-
+                page_hrefs = [f'{wrapper_page_href}#page_{i + 1}' for i in range(num_pages_per_comic[0])]
             else:
-                for i, x in enumerate(wrappers):
-                    toc.add_item(href(x), None, _('Page') + f' {i + 1}', play_order=i)
+                page_hrefs = list(map(href, wrappers))
+            self.add_pages_to_toc(toc, page_hrefs)
         else:
             po = 0
             for num_pages, comic in zip(num_pages_per_comic, comics):
@@ -284,8 +327,13 @@ class ComicInput(InputFormatPlugin):
             opf.render(m, n, 'toc.ncx')
         return os.path.abspath('metadata.opf')
 
+    def add_pages_to_toc(self, toc: TOC, page_hrefs: list[str]) -> None:
+        """Add entries to toc for a book with a single comic, whose pages are at page_hrefs"""
+        for i, x in enumerate(page_hrefs):
+            toc.add_item(x, None, _('Page') + f' {i + 1}', play_order=i)
+
     def create_wrappers(self, pages: list[str]) -> list[str]:
-        from calibre.ebooks.oeb.base import XHTML_NS
+        from calibre.ebooks.oeb.base import XHTML_NS, urlquote
 
         wrappers = []
         WRAPPER = textwrap.dedent('''\
@@ -308,7 +356,7 @@ class ComicInput(InputFormatPlugin):
         ''')
         dir = os.path.dirname(pages[0])
         for i, page in enumerate(pages):
-            wrapper = WRAPPER % (XHTML_NS, i + 1, os.path.basename(page), i + 1)
+            wrapper = WRAPPER % (XHTML_NS, i + 1, urlquote(os.path.basename(page)), i + 1)
             page = os.path.join(dir, f'page_{i + 1}.xhtml')
             with open(page, 'wb') as f:
                 f.write(wrapper.encode('utf-8'))
@@ -316,10 +364,10 @@ class ComicInput(InputFormatPlugin):
         return wrappers
 
     def create_viewer_wrapper(self, pages: list[str], cdir: str) -> str:
-        from calibre.ebooks.oeb.base import XHTML_NS
+        from calibre.ebooks.oeb.base import XHTML_NS, urlquote
 
         def page(pnum: int, src: str) -> str:
-            return f'<img id="page_{pnum + 1}" src="{os.path.basename(src)}"></img>'
+            return f'<img id="page_{pnum + 1}" src="{urlquote(os.path.basename(src))}"></img>'
 
         pages_html = '\n'.join(page(i, src) for i, src in enumerate(pages))
         base = os.path.dirname(pages[0])
@@ -349,3 +397,45 @@ class ComicInput(InputFormatPlugin):
         with open(path, 'wb') as f:
             f.write(wrapper.encode('utf-8'))
         return path
+
+
+def find_tests() -> unittest.TestSuite:
+    import io
+    import tempfile
+    import unittest
+    import zipfile
+
+    from calibre.utils.logging import DevNull
+
+    class ComicCollectionTest(unittest.TestCase):
+        def test_collection_path_traversal(self) -> None:
+            with tempfile.TemporaryDirectory() as tdir:
+                outside = os.path.join(tdir, 'outside.cbz')
+                with open(outside, 'wb') as f:
+                    f.write(b'secret')
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, 'w') as zf:
+                    zf.writestr('sub/good.cbz', b'good')
+                    lines = ['sub/good.cbz:Good', f'{outside}:Abs', 'C:/x.cbz', 'C:x.cbz']
+                    # Path of outside relative to the root of its drive (relpath() fails on
+                    # Windows when the CWD drive differs from the temp dir drive)
+                    rel_outside = os.path.splitdrive(outside)[1].replace(os.sep, '/').lstrip('/')
+                    lines += ['../' * n + rel_outside for n in range(1, 20)]
+                    zf.writestr('comics.txt', '\n'.join(lines))
+                buf.seek(0)
+                buf.name = 'test.cbc'
+                plugin = ComicInput(None)
+                plugin.log = DevNull()
+                comics = plugin.get_comics_from_collection(buf)
+                self.assertEqual([c[0] for c in comics], ['Good'])
+                with open(comics[0][1], 'rb') as f:
+                    self.assertEqual(f.read(), b'good')
+                shutil.rmtree(os.path.dirname(os.path.dirname(comics[0][1])), ignore_errors=True)
+
+    return unittest.defaultTestLoader.loadTestsFromTestCase(ComicCollectionTest)
+
+
+if __name__ == '__main__':
+    from calibre.utils.run_tests import run_tests
+
+    run_tests(find_tests)

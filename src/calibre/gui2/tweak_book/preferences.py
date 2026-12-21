@@ -51,7 +51,7 @@ from calibre.gui2.tweak_book.spell import ManageDictionaries
 from calibre.gui2.tweak_book.widgets import Dialog
 from calibre.gui2.widgets2 import ColorButton
 from calibre.startup import connect_lambda
-from calibre.utils.localization import _, get_lang, ngettext
+from calibre.utils.localization import _, get_lang
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -239,9 +239,6 @@ class BasicSettings(QWidget):  # {{{
     def default_value(self, name: str) -> object:
         s = self.settings[name]
         return s.prefs.defaults[name]
-
-    def setting_changed(self, name: str) -> bool:
-        return self.current_value(name) != self.initial_value(name)
 
 
 # }}}
@@ -981,9 +978,9 @@ class Preferences(QDialog):
         assert b is not None
         b.setToolTip(_('Restore defaults for currently displayed preferences'))
         b.clicked.connect(self.restore_current_defaults)
-        self.rconfs = b = bb.addButton(_('Restore c&onfirmations'), QDialogButtonBox.ButtonRole.ResetRole)
+        self.rconfs = b = bb.addButton(_('Restore c&onfirmations...'), QDialogButtonBox.ButtonRole.ResetRole)
         assert b is not None
-        b.setToolTip(_('Restore all disabled confirmation prompts'))
+        b.setToolTip(_('Choose disabled confirmation prompts to restore'))
         b.clicked.connect(self.restore_confirmations)
 
         l.addWidget(bb, 1, 0, 1, 2)
@@ -1053,26 +1050,10 @@ class Preferences(QDialog):
         cw.restore_defaults()
 
     def restore_confirmations(self) -> None:
-        changed = 0
-        for key in tuple(tprefs):
-            if key.endswith('_again') and tprefs.get(key) is False:
-                del tprefs[key]
-                changed += 1
-            elif key.startswith('skip_ask_to_show_current_diff_for_'):
-                del tprefs[key]
-                changed += 1
-            elif key == 'questions_to_auto_skip':
-                changed += len(tprefs[key] or ())
-                del tprefs[key]
+        from calibre.gui2.dialogs.disabled_confirmations import editor_sources, manage_disabled_confirmations, reenabled_message
 
-        msg = _('There are no disabled confirmation prompts')
-        if changed:
-            msg = ngettext(
-                'One disabled confirmation prompt was restored',
-                '{} disabled confirmation prompts were restored',
-                changed,
-            ).format(changed)
-        info_dialog(self, _('Disabled confirmations restored'), msg, show=True)
+        if count := manage_disabled_confirmations(editor_sources(), self):
+            info_dialog(self, _('Disabled confirmations restored'), reenabled_message(count), show=True)
 
     def accept(self) -> None:
         self.save_geometry(tprefs, 'preferences_geom')

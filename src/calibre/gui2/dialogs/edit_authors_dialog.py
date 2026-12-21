@@ -31,6 +31,7 @@ from calibre.utils.icu import contains, primary_contains, primary_startswith, so
 from calibre.utils.icu import lower as icu_lower
 from calibre.utils.icu import upper as icu_upper
 from calibre.utils.localization import _
+from calibre.utils.search_query_parser import exact_match_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -118,6 +119,9 @@ class EditColumnDelegate(QStyledItemDelegate):
                 editor = EditWithComplete(parent)
                 editor.set_separator(None)
                 editor.update_items_cache(self.completion_data)
+                # Ensure the cell contents are not visible behind the editor
+                # with styles that do not paint a background for line edits
+                editor.setAutoFillBackground(True)
                 return editor
         if index.column() == NOTES_COLUMN:
             item = self.table.itemFromIndex(index)
@@ -130,6 +134,7 @@ class EditColumnDelegate(QStyledItemDelegate):
 
         editor = EnLineEdit(parent)
         editor.setClearButtonEnabled(True)
+        editor.setAutoFillBackground(True)
         return editor
 
 
@@ -279,6 +284,10 @@ class EditAuthorsDialog(QDialog, Ui_EditAuthorsDialog):
         if self.table.currentIndex().isValid():
             self.table.editItem(self.table.currentItem())
 
+    def focus_current_editor(self) -> None:
+        if (w := self.table.indexWidget(self.table.currentIndex())) is not None:
+            w.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def get_item_id(self, item: QTableWidgetItem) -> int:
         col_item = self.table.item(item.row(), AUTHOR_COLUMN)
         assert col_item is not None
@@ -411,6 +420,9 @@ class EditAuthorsDialog(QDialog, Ui_EditAuthorsDialog):
             self.table.setFocus(Qt.FocusReason.OtherFocusReason)
             if select_sort or select_link:
                 self.table.editItem(select_item)
+                # The dialog is not yet visible, so the editor does not get
+                # the keyboard focus. Focus it once the dialog is shown.
+                QTimer.singleShot(0, self.focus_current_editor)
             self.start_find_pos = select_item.row() * 2 + select_item.column()
         else:
             self.table.setCurrentCell(0, 0)
@@ -554,7 +566,7 @@ class EditAuthorsDialog(QDialog, Ui_EditAuthorsDialog):
         row = context_item.row()
         au_item = self.table.item(row, AUTHOR_COLUMN)
         assert au_item is not None
-        get_gui(fail_if_absent=True).search.set_search_string('authors:="{}"'.format(str(au_item.text()).replace(r'"', r'\"')))
+        get_gui(fail_if_absent=True).search.set_search_string(exact_match_search('authors', str(au_item.text())))
 
     def copy_to_clipboard(self) -> None:
         context_item = self.context_item

@@ -115,8 +115,14 @@ class TestBookDate(TempDirTest):
         self.assertEqual(file_datetime(st), time.gmtime(OLD_TIME))  # ty: ignore[invalid-argument-type] duck typed stat result
 
     def test_missing_file(self) -> None:
-        before = time.gmtime(time.time() - 1)
-        self.assertGreater(Book(self.tdir, 'nope.epub').datetime, before)
+        # struct_time has only one second resolution and the system clock
+        # can be coarse or be adjusted, so only check that the date is
+        # bracketed by the times before and after creating the book.
+        before = time.gmtime()
+        dt = Book(self.tdir, 'nope.epub').datetime
+        after = time.gmtime()
+        self.assertLessEqual(before, dt)
+        self.assertLessEqual(dt, after)
 
     def test_defer_datetime_does_not_touch_the_file(self) -> None:
         self.write('documents/a.epub')
@@ -320,9 +326,27 @@ class TestKindle(TempDirTest):
         self.assertEqual(read('other.jpg'), b'unrelated')
 
 
+class TestVivlio(unittest.TestCase):
+    def detects(self, driver: type[USBMS], product: str | None, bcd: int = 0x0101) -> bool:
+        from calibre.devices.scanner import USBDevice
+
+        with patch('calibre.devices.interface.iswindows', False):
+            return driver(None).is_usb_connected([USBDevice(0xFFFE, 0x0001, bcd, 'Obreey', product, '')])[0]
+
+    def test_vivlio_detection(self) -> None:
+        from calibre.devices.misc import POCKETBOOK626, VIVLIO
+
+        # Real USB strings from a Vivlio Light (PB629)
+        self.assertTrue(self.detects(VIVLIO, 'Vivlio'))
+        for product in ('', None, 'PocketBook 626', 'Vivlio Light'):
+            self.assertFalse(self.detects(VIVLIO, product), product)
+            self.assertTrue(self.detects(POCKETBOOK626, product), product)
+        self.assertFalse(self.detects(VIVLIO, 'Vivlio', bcd=0x0230))
+
+
 def find_tests() -> unittest.TestSuite:
     ans = unittest.TestSuite()
-    for tc in (TestScanFiles, TestBookDate, TestBooks, TestKindle):
+    for tc in (TestScanFiles, TestBookDate, TestBooks, TestKindle, TestVivlio):
         ans.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(tc))
     return ans
 

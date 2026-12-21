@@ -50,6 +50,7 @@ from calibre.utils.icu import sort_key
 from calibre.utils.localization import _, calibre_langcode_to_name, ngettext
 from calibre.utils.resources import get_path as P
 from calibre.utils.search_query_parser import ParseException, SearchQueryParser
+from calibre.utils.themed_icons import themed_icon_paths
 from calibre_extensions.imageops import load_from_data_without_gil
 
 if TYPE_CHECKING:
@@ -135,17 +136,7 @@ class ColumnColor:  # {{{
 
 
 def themed_icon_name(icon_dir: str, icon_name: str) -> str | None:
-    root, ext = os.path.splitext(icon_name)
-    # Remove any theme from the icon name
-    root = root.removesuffix('-for-dark-theme').removesuffix('-for-light-theme')
-    # Check if the correct themed icon exists.
-    theme_suffix = '-for-dark-theme' if is_dark_theme() else '-for-light-theme'
-    d = os.path.join(icon_dir, root + theme_suffix + ext)
-    if os.path.exists(d):
-        return d
-    # No themed icon exists. Try the original name
-    d = os.path.join(icon_dir, icon_name)
-    return d if os.path.exists(d) else None
+    return themed_icon_paths(os.path.join(icon_dir, icon_name)).for_theme(is_dark_theme()) or None
 
 
 class ColumnIcon:  # {{{
@@ -433,7 +424,7 @@ class BooksModel(QAbstractTableModel):  # {{{
         self.zero_page_cache = {}
         if db:
             style_map = {'bold': self.bold_font, 'bi': self.bi_font, 'italic': self.italic_font}
-            self.styled_columns = {k: style_map.get(v, None) for k, v in db.new_api.pref('styled_columns', {}).items()}
+            self.styled_columns = {k: style_map.get(v) for k, v in db.new_api.pref('styled_columns', {}).items()}
         self.alignment_map = {}
         self.ids_to_highlight_set = set()
         self.current_highlighted_idx = None
@@ -1941,7 +1932,9 @@ class DeviceBooksModel(BooksModel):  # {{{
         def author_key(x: int) -> bytes | str:
             try:
                 ax = self.db[x].author_sort
-                if not ax:
+                # Metadata uses Unknown as the default author sort, so books
+                # without one would otherwise all sort the same
+                if not ax or ax == self.unknown:
                     raise Exception('')
             except Exception:
                 try:
@@ -1970,7 +1963,9 @@ class DeviceBooksModel(BooksModel):  # {{{
             self.sorted_map = list(range(len(self.db)))
             self.sorted_map.sort(key=keygen_fn, reverse=descending)
         self.sorted_on = (self.column_map[column], not descending)
-        self.sort_history.insert(0, self.sorted_on)
+        # Earlier sorts on the same column have no effect on the order, so
+        # drop them, which also bounds the history to one entry per column
+        self.sort_history = [self.sorted_on] + [x for x in self.sort_history if x[0] != cname]
         if hasattr(keygen, 'db'):
             setattr(keygen, 'db', None)
         if reset:

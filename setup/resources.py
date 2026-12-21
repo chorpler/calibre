@@ -93,22 +93,29 @@ class RapydScript(Command):  # {{{
     def run(self, opts):
         from calibre.utils.rapydscript import compile_all, compile_editor, compile_srv, compile_viewer
 
+        # Put the venv on PATH only while compiling so that rapydscript is
+        # found, and restore it afterwards, otherwise later commands that run
+        # calibre executables (whose shebang is /usr/bin/env python3) would
+        # pick up the venv python instead of the system one.
+        orig_path = os.environ['PATH']
         bin_dir = self.j(self.PROJECT_ROOT, '.venv', 'bin')
         if os.path.exists(bin_dir):
-            os.environ['PATH'] = bin_dir + ':' + os.environ['PATH']
-
-        if opts.only_module:
-            match opts.only_module:
-                case 'editor':
-                    compile_editor()
-                case 'srv':
-                    compile_srv()
-                case 'viewer':
-                    compile_viewer()
-                case _:
-                    raise KeyError(f'Unknown RapydScript --only-module: {opts.only_module}')
-        else:
-            compile_all()
+            os.environ['PATH'] = bin_dir + ':' + orig_path
+        try:
+            if opts.only_module:
+                match opts.only_module:
+                    case 'editor':
+                        compile_editor()
+                    case 'srv':
+                        compile_srv()
+                    case 'viewer':
+                        compile_viewer()
+                    case _:
+                        raise KeyError(f'Unknown RapydScript --only-module: {opts.only_module}')
+            else:
+                compile_all()
+        finally:
+            os.environ['PATH'] = orig_path
 
 
 # }}}
@@ -117,39 +124,41 @@ class RapydScript(Command):  # {{{
 class Resources(Command):  # {{{
     description = 'Compile various needed calibre resources'
     sub_commands = ['liberation_fonts', 'mathjax', 'rapydscript', 'hyphenation', 'piper_voices']
-    SYSTEM_CAMOUFOX_PATH = os.path.join(Command.RESOURCES, 'system-camoufox.json')
+    SYSTEM_CAMOUCAT_PATH = os.path.join(Command.RESOURCES, 'system-camoucat.json')
 
     def add_options(self, parser):
         parser.add_option(
-            '--system-camoufox',
+            '--system-camoucat',
             default=None,
-            help='Make calibre use a system provided Camoufox browser instead of downloading it. Specify the path to the'
+            help='Make calibre use a system provided Camoucat browser instead of downloading it. Specify the path to the'
             ' browser executable and the path to the directory containing its resources (fonts, fontconfig, properties.json,'
-            f' application.ini) separated by {os.pathsep!r}. For example: /usr/lib/camoufox/camoufox-bin{os.pathsep}/usr/lib/camoufox',
+            f' application.ini) separated by {os.pathsep!r}. For example: /usr/lib/camoucat/camoucat-bin{os.pathsep}/usr/lib/camoucat',
         )
+        # The name of the option from before the browser was renamed from Camoufox
+        parser.add_option('--system-camoufox', dest='system_camoucat', help='Deprecated alias for --system-camoucat')
 
-    def write_system_camoufox(self, opts):
-        if not opts.system_camoufox:
+    def write_system_camoucat(self, opts):
+        if not opts.system_camoucat:
             return
-        parts = opts.system_camoufox.split(os.pathsep)
+        parts = opts.system_camoucat.split(os.pathsep)
         if len(parts) != 2 or not parts[0] or not parts[1]:
             raise SystemExit(
-                f'--system-camoufox must specify both the path to the browser executable and the path to its resource dir separated by {os.pathsep!r}'
+                f'--system-camoucat must specify both the path to the browser executable and the path to its resource dir separated by {os.pathsep!r}'
             )
         binary, resource_dir = parts
         if not os.path.isabs(binary) or not os.path.isabs(resource_dir):
-            raise SystemExit('The paths to the system Camoufox browser and its resource dir must be absolute')
+            raise SystemExit('The paths to the system Camoucat browser and its resource dir must be absolute')
         # The paths are those in the final install, which need not exist on the build machine
         for path in (binary, resource_dir):
             if not os.path.exists(path):
                 self.warn(f'{path} does not exist')
-        self.info('\tCreating ' + self.b(self.SYSTEM_CAMOUFOX_PATH))
-        dump_json({'binary': binary, 'resource_dir': resource_dir}, self.SYSTEM_CAMOUFOX_PATH)
+        self.info('\tCreating ' + self.b(self.SYSTEM_CAMOUCAT_PATH))
+        dump_json({'binary': binary, 'resource_dir': resource_dir}, self.SYSTEM_CAMOUCAT_PATH)
 
     def run(self, opts):
         from calibre.utils.serialize import msgpack_dumps
 
-        self.write_system_camoufox(opts)
+        self.write_system_camoucat(opts)
 
         scripts = {}
         for x in ('console', 'gui'):
@@ -169,7 +178,8 @@ class Resources(Command):  # {{{
         files = [x[1] for x in iterate_over_builtin_recipe_files()]
 
         dest = self.j(self.RESOURCES, 'builtin_recipes.xml')
-        if self.newer(dest, files):
+        # Also re-created when what is recorded about each recipe changes
+        if self.newer(dest, files + [self.j(self.SRC, 'calibre', 'web', 'feeds', 'recipes', 'collection.py')]):
             self.info('\tCreating builtin_recipes.xml')
             xml = serialize_builtin_recipes()
             with open(dest, 'wb') as f:
@@ -274,7 +284,14 @@ class Resources(Command):  # {{{
             x = self.j(self.RESOURCES, x + '.pickle')
             if os.path.exists(x):
                 os.remove(x)
-        for x in ('builtin_recipes.xml', 'builtin_recipes.zip', 'template-functions.json', 'user-manual-translation-stats.json', 'system-camoufox.json'):
+        for x in (
+            'builtin_recipes.xml',
+            'builtin_recipes.zip',
+            'template-functions.json',
+            'user-manual-translation-stats.json',
+            'system-camoucat.json',
+            'system-camoufox.json',
+        ):
             x = self.j(self.RESOURCES, x)
             if os.path.exists(x):
                 os.remove(x)

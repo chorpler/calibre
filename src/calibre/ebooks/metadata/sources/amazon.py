@@ -477,7 +477,7 @@ class Worker(Thread):  # Get details {{{
                 (?P<index>[0-9.]+) # Series index
                 \s*\)
                 ''',
-            re.X,
+            re.VERBOSE,
         )
 
     def delocalize_datestr(self, raw: str) -> str:
@@ -1209,7 +1209,8 @@ class Amazon(Source):
     has_html_comments = True
     supports_gzip_transfer_encoding = True
     prefer_results_with_isbn = False
-    uses_camoufox_worker = True
+    # uses_camoufox_worker is the name used by calibre < 9.22, which this plugin is also used by, see minimum_calibre_version
+    uses_camoucat_worker = uses_camoufox_worker = True
 
     AMAZON_DOMAINS = {
         'com': _('US'),
@@ -1449,13 +1450,10 @@ class Amazon(Source):
         if mi.title and mi.series:
             for pat in (r':\s*Book\s+\d+\s+of\s+%s$', r'\(%s\)$', r':\s*%s\s+Book\s+\d+$'):
                 pat = pat % re.escape(mi.series)
-                q = re.sub(pat, '', mi.title, flags=re.I).strip()
+                q = re.sub(pat, '', mi.title, flags=re.IGNORECASE).strip()
                 if q and q != mi.title:
                     mi.title = q
                     break
-
-    def get_website_domain(self, domain: str) -> str:
-        return {'uk': 'co.uk', 'jp': 'co.jp', 'br': 'com.br', 'au': 'com.au'}.get(domain, domain)
 
     def create_query(
         self, log: Log, title: str | None = None, authors: Sequence[str] | None = None, identifiers: Identifiers | None = None
@@ -1472,7 +1470,7 @@ class Amazon(Source):
         if idomain is not None:
             domain = idomain
 
-        isbn = check_isbn(identifiers.get('isbn', None))
+        isbn = check_isbn(identifiers.get('isbn'))
         if asin is not None:
             return [asin], 'aps', domain, True
         if isbn is not None:

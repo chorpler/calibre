@@ -460,12 +460,12 @@ class AddAction(InterfaceAction):
                 else:
                     ok.append(book)
         if duplicates:
-            det_msg = '\n'.join(f'{book[book[""] or ""]}: {db.field_for("title", book_id)}' for book, book_id in duplicates)
+            det_msg = '\n'.join(f'{book[""]}:{book[book[""] or ""]}: {db.field_for("title", book_id)}' for book, book_id in duplicates)
             if question_dialog(
                 self.gui,
                 _('Duplicates found'),
                 _(
-                    'Books with some of the specified ISBNs already exist in the calibre library.'
+                    'Books with some of the specified ISBNs or other identifiers already exist in the calibre library.'
                     ' Click "Show details" for the full list. Do you want to add them anyway?'
                 ),
                 det_msg=det_msg,
@@ -733,9 +733,14 @@ class AddAction(InterfaceAction):
                 only_copy_details=True,
             )
 
-        if adder.number_of_books_added > 0 or adder.merged_books:
+        if adder.updated_book_ids:
+            # Existing books the user chose to update in the duplicates dialog
+            self.gui.library_view.model().refresh_ids(adder.updated_book_ids)
+            self.gui.refresh_cover_browser()
+
+        if adder.number_of_books_added > 0 or adder.merged_books or adder.updated_book_ids:
             # The formats of the current book could have changed if
-            # automerge is enabled
+            # automerge is enabled or existing books were updated
             current_idx = self.gui.library_view.currentIndex()
             if current_idx.isValid():
                 self.gui.library_view.model().current_changed(current_idx, current_idx)

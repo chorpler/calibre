@@ -103,7 +103,7 @@ def set_cover(container: Container, cover_path: str, report: Reporter | None = N
         be called with information about the tasks being processed.
     :param options: None or a dictionary that controls how the cover is set. The dictionary can have entries:
         **keep_aspect**: True or False  (Preserve aspect ratio of covers in EPUB)
-        **no_svg**: True or False  (Use an SVG cover wrapper in the EPUB titlepage)
+        **no_svg**: True or False  (If True, use a HTML img element for the cover in the EPUB titlepage, otherwise wrap the cover image in SVG)
         **existing**: True or False  (``cover_path`` refers to an existing image in the book)
     """
     report = report or (lambda x: x)
@@ -184,7 +184,8 @@ def find_cover_image2(container: Container, strict: bool = False) -> str | None:
 
 def find_cover_image3(container: Container) -> str | None:
     for name in container.manifest_items_with_property('cover-image'):
-        return name
+        if container.has_name(name):
+            return name
     manifest_id_map = container.manifest_id_map
     mm = container.mime_map
     for meta in container.opf_xpath('//opf:meta[@name="cover" and @content]'):
@@ -294,7 +295,8 @@ def find_cover_page(container: Container) -> str | None:
                 return name
     else:
         for name in container.manifest_items_with_property('calibre:title-page'):
-            return name
+            if container.has_name(name):
+                return name
         from calibre.ebooks.oeb.polish.toc import get_landmarks
 
         for landmark in get_landmarks(container):

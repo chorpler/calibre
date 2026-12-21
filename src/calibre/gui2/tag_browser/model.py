@@ -3,6 +3,8 @@
 
 import copy
 import os
+import re
+import sys
 import traceback
 from collections import OrderedDict
 from typing import TYPE_CHECKING, NamedTuple, cast, overload
@@ -10,10 +12,10 @@ from typing import TYPE_CHECKING, NamedTuple, cast, overload
 from qt.core import QAbstractItemModel, QFont, QIcon, QMimeData, QModelIndex, QObject, Qt, pyqtSignal
 
 from calibre.constants import config_dir
-from calibre.db.categories import Tag, category_display_order
+from calibre.db.categories import DEFAULT_HIERARCHY_SEPARATOR, Tag, category_display_order, hierarchy_components, sort_authors_by_name_in_category
 from calibre.db.constants import TEMPLATE_ICON_INDICATOR
 from calibre.ebooks.metadata import rating_to_stars
-from calibre.gui2 import config, error_dialog, file_icon_provider, gprefs, question_dialog
+from calibre.gui2 import config, error_dialog, file_icon_provider, gprefs, question_dialog, themed_icon_from_path
 from calibre.gui2.dialogs.confirm_delete import confirm
 from calibre.library.field_metadata import category_icon_map
 from calibre.utils.config import prefs, tweaks
@@ -22,12 +24,14 @@ from calibre.utils.icu import collation_order_for_partitioning, contains, lower,
 from calibre.utils.icu import lower as icu_lower
 from calibre.utils.icu import upper as icu_upper
 from calibre.utils.localization import _
+from calibre.utils.search_query_parser import escape_search_value
 from calibre.utils.serialize import json_dumps, json_loads
+from calibre.utils.themed_icons import escape_theme_suffix, remove_themed_icon_files, rename_themed_icon_files
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Container, Iterable, Mapping, MutableMapping, Sequence
     from types import EllipsisType
-    from typing import Any, Never, TypedDict, Unpack
+    from typing import Any, TypedDict, Unpack
 
     from qt.core import QWidget
 
@@ -217,11 +221,14 @@ class TagTreeItem:  # {{{
                         if node.type != self.TAG or node.type == self.ROOT:
                             break
                     if val_icon is None and TEMPLATE_ICON_INDICATOR in self.value_icons[category]:
+                        # Use the node values so that the count and rating
+                        # include children in hierarchical categories
+                        avg_rating = self.average_rating
                         v = {
                             'category': category,
                             'value': tag.original_name,
-                            'count': getattr(tag, 'count', ''),
-                            'avg_rating': getattr(tag, 'avg_rating', ''),
+                            'count': self.item_count,
+                            'avg_rating': '' if avg_rating is None else avg_rating,
                         }
                         from calibre.gui2.ui import get_gui
 
@@ -240,7 +247,7 @@ class TagTreeItem:  # {{{
                 if val_icon is not None:
                     cc = self.value_icon_cache.get(val_icon[0])
                     if cc is None:
-                        cc = QIcon.ic(os.path.join(self.icon_config_dir, val_icon[0]))
+                        cc = themed_icon_from_path(os.path.join(self.icon_config_dir, val_icon[0]))
                         if cc.isNull():
                             cc = self.category_custom_icons.get(tag.category, None)
                         self.value_icon_cache[val_icon[0]] = cc
@@ -502,7 +509,7 @@ class TagsModel(QAbstractItemModel):  # {{{
         self.value_icon_cache: dict[str, QIcon | None] = {}
         self.icon_config_dir = os.path.join(config_dir, 'tb_icons')
         for k, v in self.prefs['tags_browser_category_icons'].items():
-            icon = QIcon(os.path.join(self.icon_config_dir, v))
+            icon = themed_icon_from_path(os.path.join(self.icon_config_dir, v))
             if len(icon.availableSizes()) > 0:
                 self.category_custom_icons[k] = icon
         self.categories_with_ratings = ['authors', 'series', 'publisher', 'tags']
@@ -521,6 +528,7 @@ class TagsModel(QAbstractItemModel):  # {{{
         self.row_map: list[str] = []
         self.categories: OrderedDict[str, str | None] = OrderedDict()
         self.hierarchical_categories: dict[str | None, bool] = {}
+        self.hierarchy_separators: dict[str, str] | None = None
         self.db: LibraryDatabase | None = None
         self.tree_is_built = False
         self.root_item = self.create_node(icon_map=self.icon_state_map)
@@ -544,9 +552,9 @@ class TagsModel(QAbstractItemModel):  # {{{
         if old_icon is not None:
             old_path = os.path.join(self.icon_config_dir, old_icon)
             _, ext = os.path.splitext(old_path)
-            new_icon = new_key + ext
+            new_icon = escape_theme_suffix(new_key) + ext
             new_path = os.path.join(self.icon_config_dir, new_icon)
-            os.replace(old_path, new_path)
+            rename_themed_icon_files(old_path, new_path)
             self.set_custom_category_icon(new_key, new_icon)
             self.set_custom_category_icon(old_key, None)
 
@@ -576,11 +584,8 @@ class TagsModel(QAbstractItemModel):  # {{{
 
     def _remove_icon_file(self, file_name: str | None) -> None:
         if file_name is not None:
-            path = os.path.join(self.icon_config_dir, file_name)
-            try:
-                os.remove(path)
-            except Exception:
-                pass
+            for path, err in remove_themed_icon_files(os.path.join(self.icon_config_dir, file_name)):
+                print(f'Failed to remove the Tag browser icon file {path} with error: {err}', file=sys.stderr)
 
     def remove_value_icon(self, key: str, value: str, file_name: str | None) -> None:
         self.value_icons = self.prefs['tags_browser_value_icons']
@@ -603,7 +608,7 @@ class TagsModel(QAbstractItemModel):  # {{{
         d = self.prefs['tags_browser_category_icons']
         if path:
             d[key] = path
-            self.category_custom_icons[key] = QIcon(os.path.join(self.icon_config_dir, path))
+            self.category_custom_icons[key] = themed_icon_from_path(os.path.join(self.icon_config_dir, path))
         else:
             self._remove_icon_file(d.pop(key, None))
             self.category_custom_icons.pop(key, None)
@@ -746,6 +751,7 @@ class TagsModel(QAbstractItemModel):  # {{{
         self.node_map = {}
         self.category_nodes = []
         self.hierarchical_categories = {}
+        self.hierarchy_separators = None
         self.root_item = self.create_node(icon_map=self.icon_state_map)
         try:
             self._rebuild_node_tree(state_map=state_map)
@@ -768,6 +774,7 @@ class TagsModel(QAbstractItemModel):  # {{{
         self.categories = OrderedDict()
         self.row_map = []
         self.hierarchical_categories = {}
+        self.hierarchy_separators = None
         self.root_item = self.create_node(icon_map=self.icon_state_map)
         for node in old_node_map.values():
             node.break_cycles()
@@ -804,7 +811,7 @@ class TagsModel(QAbstractItemModel):  # {{{
             self.prefs['tag_browser_folders_first'],
             tuple(cast('Iterable[str]', db.prefs.get('tag_browser_dont_collapse', self.prefs['tag_browser_dont_collapse'])) or ()),
             tuple(self.icon_state_map),
-            tuple(sorted(db.new_api.pref('categories_using_hierarchy', ()))),
+            tuple(sorted(db.new_api.hierarchy_separators().items())),
             bool(db.data.get_base_restriction() or db.data.get_search_restriction()),
         )
 
@@ -994,12 +1001,6 @@ class TagsModel(QAbstractItemModel):  # {{{
                 collapse_model = 'partition'
                 collapse_template = tweaks['categories_collapsed_popularity_template']
 
-        def get_name_components(name: str) -> list[str]:
-            components = [t.strip() for t in name.split('.') if t.strip()]
-            if len(components) == 0 or '.'.join(components) != name:
-                components = [name]
-            return components
-
         def sort_folders_first(node: TagTreeItem) -> None:
             # The sort is stable, so the chosen sort order is kept among the
             # folders and among the other items. Category nodes such as
@@ -1105,6 +1106,7 @@ class TagsModel(QAbstractItemModel):  # {{{
 
             last_idx = -collapse
             category_is_hierarchical = self.is_key_a_hierarchical_category(key)
+            key_sep = self.hierarchy_separator(key)
 
             for idx, tag in enumerate(data[key]):
                 components = None
@@ -1116,21 +1118,21 @@ class TagsModel(QAbstractItemModel):  # {{{
                     if collapse_model == 'partition':
                         # Only partition at the top level. This means that we must
                         # not do a break until the outermost component changes.
-                        if idx >= last_idx + collapse and not tag.original_name.startswith(top_level_component + '.'):
+                        if idx >= last_idx + collapse and not tag.original_name.startswith(top_level_component + key_sep):
                             if cat_len > idx + collapse:
                                 last = idx + collapse - 1
                             else:
                                 last = cat_len - 1
                             if category_is_hierarchical:
                                 ct = copy.copy(data[key][last])
-                                components = get_name_components(ct.original_name)
+                                components = hierarchy_components(ct.original_name, key_sep)
                                 ct.sort = ct.name = components[0]
                                 d = {'last': ct}
                                 # Do the first node after the last node so that
                                 # the components array contains the right values
                                 # to be used later
                                 ct2 = copy.copy(tag)
-                                components = get_name_components(ct2.original_name)
+                                components = hierarchy_components(ct2.original_name, key_sep)
                                 ct2.sort = ct2.name = components[0]
                                 d['first'] = ct2
                             else:
@@ -1184,8 +1186,11 @@ class TagsModel(QAbstractItemModel):  # {{{
                 # category display order is important here. The following works
                 # only if all the non-User categories are displayed before the
                 # User categories
+                # Items in User categories use the separator of the category
+                # they come from
+                tag_sep = key_sep if tag.category == key else self.hierarchy_separator(tag.category)
                 if category_is_hierarchical or tag.is_hierarchical:
-                    components = get_name_components(tag.original_name)
+                    components = hierarchy_components(tag.original_name, tag_sep)
                 else:
                     components = [tag.original_name]
 
@@ -1194,6 +1199,9 @@ class TagsModel(QAbstractItemModel):  # {{{
                 ):
                     n = self.create_node(parent=node_parent, data=tag, tooltip=tt, is_gst=is_gst, icon_map=self.icon_state_map)
                     category_child_map[tag.name, tag.category] = n
+                    if category_is_hierarchical:
+                        # This item can be the parent of the following ones
+                        top_level_component = components[0]
                 else:
                     child_key = key if is_gst else tag.category
                     for i, comp in enumerate(components):
@@ -1216,8 +1224,8 @@ class TagsModel(QAbstractItemModel):  # {{{
                             intermediate_nodes[t.original_name, child_key] = t
                         else:
                             if i < len(components) - 1:
-                                original_name = '.'.join(components[: i + 1])
-                                t = intermediate_nodes.get((original_name, child_key), None)
+                                original_name = tag_sep.join(components[: i + 1])
+                                t = intermediate_nodes.get((original_name, child_key))
                                 if t is None:
                                     t = copy.copy(tag)
                                     t.original_name = original_name
@@ -1345,11 +1353,6 @@ class TagsModel(QAbstractItemModel):  # {{{
         sitb_db.data.set_in_tag_browser(id_set)
         return changed
 
-    def get_category_editor_data(self, category: str) -> list[tuple[int | str | None, str, int]] | None:
-        for cat in self.root_item.children:
-            if cat.category_key == category:
-                return [(t.tag.id, t.tag.original_name, t.tag.count) for t in cat.child_tags() if t.tag.count > 0]
-
     def is_in_user_category(self, index: QModelIndex) -> bool:
         if not index.isValid():
             return False
@@ -1374,6 +1377,15 @@ class TagsModel(QAbstractItemModel):  # {{{
             )
             self.hierarchical_categories[key] = result
         return result
+
+    def hierarchy_separator(self, key: str | None) -> str:
+        "The separator between the levels of the items in the category key"
+        seps = self.hierarchy_separators
+        if seps is None:
+            hs_db = self.db
+            assert hs_db is not None
+            seps = self.hierarchy_separators = hs_db.new_api.hierarchy_separators()
+        return seps.get(key or '', DEFAULT_HIERARCHY_SEPARATOR)
 
     def is_index_on_a_hierarchical_category(self, index: QModelIndex) -> bool:
         if not index.isValid():
@@ -1455,11 +1467,12 @@ class TagsModel(QAbstractItemModel):  # {{{
                 # work out the part of the source name to use in the rename
                 # It isn't necessarily a simple name but might be the remaining
                 # levels of the hierarchy
-                part = src_item.tag.original_name.rpartition('.')
+                sep = self.hierarchy_separator(src_item.tag.category)
+                part = src_item.tag.original_name.rpartition(sep)
                 src_simple_name = part[2]
                 # work out the new prefix, the destination node name
                 if dest.type == TagTreeItem.TAG:
-                    new_name = dest_item.tag.original_name + '.' + src_simple_name
+                    new_name = dest_item.tag.original_name + sep + src_simple_name
                 else:
                     new_name = src_simple_name
                 if self.get_in_vl():
@@ -1851,9 +1864,9 @@ class TagsModel(QAbstractItemModel):  # {{{
         traceback.print_stack()
         return False
 
-    def create_node(self, *args: Never, **kwargs: Unpack[TagTreeItemKwargs]) -> TagTreeItem:
+    def create_node(self, **kwargs: Unpack[TagTreeItemKwargs]) -> TagTreeItem:
         # Nodes are always created using keyword arguments, see TagTreeItem
-        node = TagTreeItem(*args, **kwargs)
+        node = TagTreeItem(**kwargs)
         self.node_map[id(node)] = node
         node.category_custom_icons = self.category_custom_icons
         node.value_icons = self.value_icons
@@ -2027,11 +2040,11 @@ class TagsModel(QAbstractItemModel):  # {{{
             # so, remove the old name because it would be a duplicate. This can
             # happen if two items in the item_category were renamed to the same
             # name.
-            if ucat.get(new_name, None) == item_category:
+            if ucat.get(new_name) == item_category:
                 if ucat.pop(item_name, None) is not None:
                     # Only update the user_cats when something changes
                     user_cats[k] = [(n, c, 0) for n, c in ucat.items()]
-            elif ucat.get(item_name, None) == item_category:
+            elif ucat.get(item_name) == item_category:
                 # If the old name/item_category exists, rename it to the new
                 # name using del/add
                 del ucat[item_name]
@@ -2321,7 +2334,9 @@ class TagsModel(QAbstractItemModel):  # {{{
             for tag_item in node.all_children():
                 if tag_item.type == TagTreeItem.CATEGORY:
                     if self.collapse_model == 'first letter' and tag_item.temporary and not key.startswith('@') and tag_item.tag.state:
-                        k = 'author_sort' if key == 'authors' else key
+                        k = key
+                        if key == 'authors' and (self.db is None or not sort_authors_by_name_in_category(key, self.db.field_metadata)):
+                            k = 'author_sort'
                         letters_seen = {}
                         for subnode in tag_item.children:
                             if subnode.tag.sort:
@@ -2358,10 +2373,11 @@ class TagsModel(QAbstractItemModel):  # {{{
                     tokens_db = self.db
                     assert tokens_db is not None
                     assert tag.category is not None
-                    if tokens_db.field_metadata[tag.category]['is_csp']:
+                    fm = tokens_db.field_metadata[tag.category]
+                    if fm['is_csp']:
                         add_colon = True
 
-                    if tag.name and tag.name[0] in stars:  # char is a star or a half. Assume rating
+                    if fm['datatype'] == 'rating' and tag.name and tag.name[0] in stars:  # char is a star or a half
                         rnum = len(tag.name)
                         if tag.name.endswith(stars[-1]):
                             rnum = f'{rnum - 1}.5'
@@ -2379,7 +2395,14 @@ class TagsModel(QAbstractItemModel):  # {{{
                         if tag in nodes_seen:
                             continue
                         nodes_seen.add(tag)
-                        n = name.replace(r'"', r'\"')
+                        if name.startswith('.') and not add_colon and not node.is_gst and category != 'search':
+                            # A leading period in an equality search means a
+                            # hierarchical search, so use an anchored regular
+                            # expression to match the name literally
+                            pat = '^' + re.escape(name) + (f'(?:{re.escape(self.hierarchy_separator(tag.category))}|$)' if use_prefix else '$')
+                            ans.append(f'{prefix}{category}:"~{escape_search_value(pat)}"')
+                            continue
+                        n = escape_search_value(name)
                         if name.startswith('.'):
                             n = '.' + n
                         ans.append('{}{}:"={}{}{}"'.format(prefix, category, '.' if use_prefix else '', n, ':' if add_colon else ''))

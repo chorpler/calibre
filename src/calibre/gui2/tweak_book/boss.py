@@ -1103,9 +1103,9 @@ class Boss(QObject):
         self.commit_all_editors_to_container()
         k: DiffDialogKwargs = {} if allow_revert else {'revert_msg': None}
         d = self.create_diff_dialog(**k)
-        previous_container = self.global_undo.previous_container
-        connect_lambda(d.revert_requested, self, lambda self: self.revert_requested(previous_container))
+        # Revert to the same container that is shown in the comparison
         other = to_container or self.global_undo.previous_container
+        connect_lambda(d.revert_requested, self, lambda self: self.revert_requested(other))
         d.container_diff(
             other,
             self.global_undo.current_container,
@@ -1125,7 +1125,17 @@ class Boss(QObject):
         cb = QCheckBox(_('Show this popup again'))
         k.addWidget(cb)
         cb.setChecked(True)
-        connect_lambda(cb.toggled, d, lambda d, checked: tprefs.set('skip_ask_to_show_current_diff_for_' + name, not checked))
+
+        def show_again_toggled(checked: bool) -> None:
+            from calibre.gui2.dialogs.disabled_confirmations import PromptKind, forget_disabled_confirmation, remember_disabled_confirmation
+
+            tprefs.set('skip_ask_to_show_current_diff_for_' + name, not checked)
+            if checked:
+                forget_disabled_confirmation(tprefs, PromptKind.diff, name)
+            else:
+                remember_disabled_confirmation(tprefs, PromptKind.diff, name, title, msg)
+
+        cb.toggled.connect(show_again_toggled)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, d)
         k.addWidget(bb)
         bb.accepted.connect(d.accept)
@@ -2222,11 +2232,16 @@ class Boss(QObject):
     def edit_file(self, name: str, syntax: str | None = None, use_template: str | None = None) -> EditorType | int:
         """Open the file specified by name in an editor
 
-        :param syntax: The media type of the file, for example, ``'text/html'``. If not specified it is guessed from the file extension.
+        :param syntax: The editor syntax to use for the file, one of ``'html'``, ``'css'``, ``'xml'``,
+            ``'javascript'``, ``'text'`` or ``'raster_image'``. A media type, for example, ``'text/html'``
+            is also accepted and converted to the corresponding syntax. If not specified it is guessed
+            from the file extension.
         :param use_template: A template to initialize the opened editor with
         """
         editor = editors.get(name, None)
         if editor is None:
+            if syntax and '/' in syntax:
+                syntax = syntax_from_mime(name, syntax)
             syntax = syntax or syntax_from_mime(name, guess_type(name))
             if use_template is None:
                 data = current_container().raw_data(name)

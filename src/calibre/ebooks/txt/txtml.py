@@ -50,6 +50,7 @@ HEADING_TAGS = [
 
 SPACE_TAGS = [
     'td',
+    'th',
     'br',
 ]
 
@@ -138,10 +139,9 @@ class TXTMLizer:
         # Replace bad characters.
         text = text.replace('\xa0', ' ')
 
-        # Replace tabs, vertical tags and form feeds with single space.
-        text = text.replace('\t+', ' ')
-        text = text.replace('\v+', ' ')
-        text = text.replace('\f+', ' ')
+        # Replace vertical tabs and form feeds with single space. Tabs are
+        # kept as they are used for paragraph indentation.
+        text = re.sub(r'[\v\f]+', ' ', text)
 
         # Single line paragraph.
         text = re.sub(r'(?<=.)\n(?=.)', ' ', text)
@@ -179,7 +179,7 @@ class TXTMLizer:
             lines = text.splitlines()
             for line in lines:
                 while len(line) > max_length:
-                    space = line.rfind(' ', 0, max_length)
+                    space = line.rfind(' ', 0, max_length + 1)
                     if space != -1:
                         # Space was found.
                         short_lines.append(line[:space])
@@ -328,5 +328,145 @@ def find_tests() -> unittest.TestSuite:
             self.assertEqual(lines, ['foo', 'bar', 'baz', 'xy', 'z'])
             lines = [l.strip() for l in convert(html, ('remove_paragraph_spacing', True, 3)).splitlines() if l.strip()]
             self.assertEqual(lines, ['foo', 'bar', 'baz', 'xy', 'z'])
+
+        def test_txt_table_header_cells(self) -> None:
+            html = '<html><body><table><tr><th>City</th><th>Population</th></tr><tr><td>Example</td><td>1000</td></tr></table></body></html>'
+            lines = [l.strip() for l in convert(html).splitlines() if l.strip()]
+            self.assertEqual(lines, ['City Population', 'Example 1000'])
+
+        def test_txt_plus_after_tab(self) -> None:
+            html = '<html><body><p>+358 123</p><p>A&#9;+ B</p></body></html>'
+            for recs in ((), (('remove_paragraph_spacing', True, 3),)):
+                lines = [l.strip() for l in convert(html, *recs).splitlines() if l.strip()]
+                self.assertEqual(lines, ['+358 123', 'A\t+ B'])
+
+        def test_txt_max_line_length(self) -> None:
+            html = '<html><body><p>ABCDE FGHIJ KLMNO</p></body></html>'
+            text = convert(html, ('max_line_length', 5, 3), ('force_max_line_length', True, 3))
+            self.assertEqual(text.strip().splitlines(), ['ABCDE', 'FGHIJ', 'KLMNO'])
+
+        def test_textile_abbr(self) -> None:
+            html = '<html><body><p>Ask <abbr>NASA</abbr> or <abbr title="Example">EX</abbr> today.</p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3))
+            self.assertIn('Ask NASA or EX(Example) today.', text)
+
+        def test_markdown_image_alt(self) -> None:
+            html = '<html><body><p>A <img src="x.png"> B <img src="x.png" alt="R ]"></p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'markdown', 3), ('keep_image_references', True, 3))
+            self.assertIn(r'A ![](x.png) B ![R \]](x.png)', text)
+            text = convert(html, ('txt_output_formatting', 'markdown', 3), ('use_alt_text_for_images', True, 3))
+            self.assertIn(r' B R \]', text)
+
+        def test_markdown_table(self) -> None:
+            def md_lines(html: str) -> list[str]:
+                text = convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'markdown', 3))
+                return [l.rstrip() for l in text.splitlines() if l.strip()]
+
+            self.assertEqual(
+                md_lines(
+                    '<table><caption>Cap</caption><tfoot><tr><td>F</td><td colspan="2">G</td></tr></tfoot>'
+                    '<thead><tr><th>City</th><th>Pop</th><th>N</th></tr></thead>'
+                    '<tbody><tr><td rowspan="2">A|B</td><td><b>1</b></td><td><p>x</p><p>y</p></td></tr>'
+                    '<tr><td>2</td><td style="display:none">hidden</td><td>C<table><tr><td>i1</td><td>i2</td></tr></table></td></tr></tbody>'
+                    '</table><p>After</p>'
+                ),
+                [
+                    'Cap',
+                    '| City | Pop   | N       |',
+                    '| ---- | ----- | ------- |',
+                    r'| A\|B | **1** | x y     |',
+                    '|      | 2     | C i1 i2 |',
+                    '| F    | G     |         |',
+                    'After',
+                ],
+            )
+            # Without th cells there is no header row, so an empty one is used
+            self.assertEqual(
+                md_lines('<blockquote><table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr></table></blockquote>'),
+                [
+                    '>',
+                    '> |     |     |',
+                    '> | --- | --- |',
+                    '> | a   |     |',
+                    '> | b   | c   |',
+                ],
+            )
+            # Block level syntax is not used inside cells, rowspans end with
+            # their row group and tables in lists are indented
+            self.assertEqual(
+                md_lines(
+                    '<blockquote><table><tbody><tr><td rowspan="3"><h2>H</h2><ul><li>l1</li><li>l2</li></ul><hr/><p>x</p><p>y</p></td>'
+                    '<td rowspan="²">b</td></tr></tbody><tfoot><tr><td>F</td><td>G</td></tr></tfoot></table></blockquote>'
+                    '<ul><li>item<table><tr><th>t</th></tr></table></li></ul>'
+                ),
+                [
+                    '>',
+                    '> |                 |     |',
+                    '> | --------------- | --- |',
+                    '> | **H** l1 l2 x y | b   |',
+                    '> | F               | G   |',
+                    '+ item',
+                    '\t| t   |',
+                    '\t| --- |',
+                ],
+            )
+
+        def test_markdown_emphasis(self) -> None:
+            def md_lines(html: str) -> list[str]:
+                text = convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3))
+                return [l.rstrip() for l in text.splitlines() if l.strip()]
+
+            # Emphasis does not span blocks, is never empty and is kept away from whitespace
+            self.assertEqual(
+                md_lines(
+                    '<div style="font-weight:bold">x<p>a</p><ul><li>l</li></ul><blockquote><p>q</p></blockquote>y</div>'
+                    '<p>A<b></b>B<i> </i>C <b>bold </b>text<span style="font-weight:bold">s</span><b>t</b></p>'
+                ),
+                [
+                    '**x**',
+                    '**a**',
+                    '+ **l**',
+                    '>',
+                    '> **q**',
+                    '**y**',
+                    'AB C **bold** text**st**',
+                ],
+            )
+            # Nesting with links and code, emphasis markers are literal in code
+            self.assertEqual(
+                md_lines(
+                    '<p><a href="http://x.com"><b>l</b> k</a> <b>x <code>y</code></b> <code>a<b>b</b></code> <i>i <b>b</b></i></p>'
+                    '<h2><i>T</i></h2><table><tr><th><i>h</i></th></tr></table>'
+                ),
+                [
+                    '[**l** k](http://x.com) **x `y`** `ab` *i **b***',
+                    '## *T*',
+                    '| *h* |',
+                    '| --- |',
+                ],
+            )
+            # Emphasis outside a link is not closed inside its text, text after
+            # comments is escaped, empty code is dropped and bold is only
+            # omitted in headings when inherited from them
+            self.assertEqual(
+                md_lines(
+                    '<p><b><a href="http://x.com">t<div>u</div></a></b> <b>x<!-- c -->y*z <code></code></b></p>'
+                    '<h1>a <span style="font-weight:normal">n <span style="font-weight:bold">b</span></span></h1>'
+                ),
+                [
+                    '**[t',
+                    'u',
+                    r'](http://x.com) xy\*z**',
+                    '# a n **b**',
+                ],
+            )
+
+        def test_textile_image_alt(self) -> None:
+            html = '<html><body><p>Before <img src="x.png" alt="red square"> after.</p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3), ('use_alt_text_for_images', True, 3))
+            self.assertIn('Before red square after.', text)
+            self.assertNotIn('!', text)
+            text = convert(html, ('txt_output_formatting', 'textile', 3), ('keep_image_references', True, 3))
+            self.assertIn('!x.png(red square)!', text)
 
     return unittest.defaultTestLoader.loadTestsFromTestCase(TXTOutputTest)
