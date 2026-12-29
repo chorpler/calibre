@@ -1,7 +1,10 @@
 #!/usr/bin/env python
 # License: GPL v3 Copyright: 2020, Kovid Goyal <kovid at kovidgoyal.net>
 
+import re
 from datetime import date
+
+SECURITY_SEVERITIES = ('low', 'medium', 'high', 'critical')
 
 
 def parse(raw, parse_dates=True):
@@ -70,6 +73,14 @@ def parse(raw, parse_dates=True):
                 if x == 'major':
                     item['type'] = x
                     continue
+                key, sep, severity = x.partition(':')
+                if key == 'security':
+                    if severity not in SECURITY_SEVERITIES:
+                        raise ValueError(f'Security severity must be one of {", ".join(SECURITY_SEVERITIES)} at line: {linenum}')
+                    if 'security' in item:
+                        raise ValueError(f'Multiple security annotations at line: {linenum}')
+                    item['security'] = severity
+                    continue
                 num = int(x)
                 item.setdefault('tickets', []).append(num)
             item['title'] = line[idx + 1 :].strip()
@@ -83,6 +94,9 @@ def parse(raw, parse_dates=True):
             del item['description']
         if 'description' in item:
             item['description'] = item['description'].strip()
+        cves = re.findall(r'CVE-\d{4}-\d{4,}', f'{item["title"]} {item.get("description", "")}')
+        if cves:
+            item['cves'] = list(dict.fromkeys(cves))
         return item
 
     def in_item(linenum, line, stripped_line):
@@ -94,6 +108,7 @@ def parse(raw, parse_dates=True):
             finalize_item(item)
             return start_item(linenum, line, stripped_line)
         if line.startswith('}}}'):
+            finalize_item(item)
             return in_entry(linenum, line, stripped_line)
         if not stripped_line:
             if 'description' not in item:

@@ -196,13 +196,12 @@ def _parse_authors(root: _Element, ctx: Context) -> list[str]:
     authors = []
     # pick up authors but only from 1 section <title-info>; otherwise it is not consistent!
     # Those are fallbacks: <src-title-info>, <document-info>
-    author = None
     for author_sec in ['title-info', 'src-title-info', 'document-info']:
         for au in ctx.XPath(f'//fb:{author_sec}/fb:author')(root):
             author = _parse_author(au, ctx)
             if author:
                 authors.append(author)
-        if author:
+        if authors:
             break
 
     # if no author so far
@@ -215,7 +214,8 @@ def _parse_authors(root: _Element, ctx: Context) -> list[str]:
 def _parse_author(elm_author: _Element, ctx: Context) -> str:
     """Returns a list of display author and sortable author"""
 
-    xp_templ = 'normalize-space(fb:%s/text())'
+    # Read the whole element. A comment can split a name into several text nodes.
+    xp_templ = 'normalize-space(fb:%s)'
 
     author = ctx.XPath(xp_templ % 'first-name')(elm_author)
     lname = ctx.XPath(xp_templ % 'last-name')(elm_author)
@@ -236,14 +236,12 @@ def _parse_author(elm_author: _Element, ctx: Context) -> str:
 
 
 def _parse_book_title(root: _Element, ctx: Context) -> str:
-    # <title-info> has a priority.   (actually <title-info>  is mandatory)
-    # other are backup solution (sequence is important. Other than in fb2-doc)
-    xp_ti = '//fb:title-info/fb:book-title/text()'
-    xp_pi = '//fb:publish-info/fb:book-title/text()'
-    xp_si = '//fb:src-title-info/fb:book-title/text()'
-    book_title = ctx.XPath(f'normalize-space({xp_ti}|{xp_pi}|{xp_si})')(root)
-
-    return book_title
+    # Read the whole element. A comment can split the title into several text nodes.
+    for path in ('title-info/fb:book-title', 'src-title-info/fb:book-title', 'publish-info/fb:book-title', 'publish-info/fb:book-name'):
+        title = ctx.XPath(f'normalize-space(//fb:{path}[normalize-space()])')(root)
+        if title:
+            return str(title)
+    return ''
 
 
 def _parse_cover(root: _Element, mi: Metadata, ctx: Context) -> None:
@@ -530,14 +528,13 @@ def set_metadata(stream: IO[bytes], mi: Metadata, apply_null: bool = False, upda
     raw = b'<?xml version="1.0" encoding="UTF-8"?>\n'
     raw += etree.tostring(root, method='xml', encoding='utf-8', xml_declaration=False)
 
-    stream.seek(0)
-    stream.truncate()
     if zip_file_name:
-        from calibre.utils.zipfile import ZipFile
+        from calibre.utils.zipfile import safe_replace
 
-        with ZipFile(stream, 'w') as zf:
-            zf.writestr(zip_file_name, raw)
+        safe_replace(stream, zip_file_name, raw)
     else:
+        stream.seek(0)
+        stream.truncate()
         stream.write(raw)
 
 
@@ -579,6 +576,23 @@ def find_tests() -> unittest.TestSuite:
             stream.seek(0)
             return get_metadata(stream)
 
+        def test_fb2_metadata_preserves_archive_members(self) -> None:
+            from calibre.utils.zipfile import ZipFile
+
+            stream = BytesIO()
+            with ZipFile(stream, 'w') as zf:
+                zf.writestr('notes.txt', b'Keep this')
+                zf.writestr('Text/book.FB2', raw)
+                zf.writestr('other.fb2', raw)
+            set_metadata(stream, MetaInformation('New title', ['A B']))
+            stream.seek(0)
+            with ZipFile(stream) as zf:
+                self.assertEqual(zf.namelist(), ['notes.txt', 'Text/book.FB2', 'other.fb2'])
+                self.assertEqual(zf.read('notes.txt'), b'Keep this')
+                self.assertEqual(zf.read('other.fb2'), raw)
+                self.assertEqual(get_metadata(BytesIO(zf.read('Text/book.FB2'))).title, 'New title')
+                self.assertIsNone(zf.testzip())
+
         def test_fb2_metadata_clear_fields(self) -> None:
             # Only the null fields in null_fields are removed
             o = self.roundtrip(MetaInformation('New', ['A B']), null_fields=('tags', 'publisher'))
@@ -602,6 +616,43 @@ def find_tests() -> unittest.TestSuite:
             self.assertIsNone(o.publisher)
             self.assertIsNone(o.comments)
             self.assertEqual((o.title, o.authors), ('T', ['A B']))
+
+        def test_fb2_complete_title(self) -> None:
+            def title(value: bytes, source: bytes = b'', publication: bytes = b'') -> str:
+                data = raw.replace(b'<book-title>T', b'<book-title>' + value)
+                data = data.replace(b'<publish-info>', source + b'<publish-info>' + publication)
+                return get_metadata(BytesIO(data)).title
+
+            alternate = b'<src-title-info><book-title>Original</book-title></src-title-info>'
+            edition = b'<book-name>Print edition</book-name>'
+            self.assertEqual(title(b'First<!-- note -->  &amp; second', alternate, edition), 'First & second')
+            self.assertEqual(title(b'   ', alternate, edition), 'Original')
+            self.assertEqual(title(b'', publication=edition), 'Print edition')
+            self.assertEqual(title(b'', publication=b'<book-title>Legacy</book-title>'), 'Legacy')
+
+        def test_fb2_complete_author(self) -> None:
+            def authors(author: bytes) -> list[str]:
+                data = raw.replace(b'<first-name>A</first-name><last-name>B</last-name>', author)
+                return get_metadata(BytesIO(data)).authors
+
+            names = b'<first-name>Ab<!--c-->cd</first-name><middle-name>E<!--c-->f</middle-name><last-name>G<!--c-->h</last-name>'
+            self.assertEqual(authors(names), ['Abcd Ef Gh'])
+            self.assertEqual(authors(b'<nickname>Ni<!--c-->ck</nickname>'), ['Nick'])
+
+        def test_fb2_author_fallback(self) -> None:
+            book_author = b'<author><first-name>A</first-name><last-name>B</last-name></author>'
+            blank = b'<author><nickname>  </nickname></author>'
+            src = raw.replace(
+                b'<publish-info>',
+                b'<src-title-info><author><nickname>Original</nickname></author><author/></src-title-info>'
+                b'<document-info><author><nickname>Editor</nickname></author></document-info><publish-info>',
+            )
+            # Use all named authors from the first section with any, even if the last entry is empty.
+            two = book_author + b'<author><nickname>Second</nickname></author>' + blank
+            self.assertEqual(get_metadata(BytesIO(src.replace(book_author, two))).authors, ['A B', 'Second'])
+            src = src.replace(book_author, blank)
+            self.assertEqual(get_metadata(BytesIO(src)).authors, ['Original'])
+            self.assertEqual(get_metadata(BytesIO(src.replace(b'Original', b''))).authors, ['Editor'])
 
         def test_fb2_pubdate_from_year(self) -> None:
             # only the year is stored, the date must not depend on when the file is read

@@ -34,6 +34,7 @@ from .namespaces import (  # ruff: ignore[unused-import]
     DRAWNS,
     FONS,
     FORMNS,
+    LOEXTNS,
     MATHNS,
     METANS,
     NUMBERNS,
@@ -48,6 +49,7 @@ from .namespaces import (  # ruff: ignore[unused-import]
     XLINKNS,
 )
 from .opendocument import load
+from .text import H, P
 
 # Handling of styles
 #
@@ -421,6 +423,7 @@ class ODF2XHTML(handler.ContentHandler):
             (NUMBERNS, 'text-style'): (self.s_ignorexml, None),
             (OFFICENS, 'annotation'): (self.s_ignorexml, None),
             (OFFICENS, 'automatic-styles'): (self.s_office_automatic_styles, None),
+            (OFFICENS, 'binary-data'): (self.s_ignorecont, None),
             (OFFICENS, 'document'): (self.s_office_document_content, self.e_office_document_content),
             (OFFICENS, 'document-content'): (self.s_office_document_content, self.e_office_document_content),
             (OFFICENS, 'forms'): (self.s_ignorexml, None),
@@ -456,6 +459,7 @@ class ODF2XHTML(handler.ContentHandler):
             (STYLENS, 'table-properties'): (self.s_style_handle_properties, None),
             (STYLENS, 'text-properties'): (self.s_style_handle_properties, None),
             (SVGNS, 'desc'): (self.s_ignorexml, None),
+            (SVGNS, 'title'): (self.s_ignorecont, None),
             (TABLENS, 'covered-table-cell'): (self.s_ignorexml, None),
             (TABLENS, 'table-cell'): (self.s_table_table_cell, self.e_table_table_cell),
             (TABLENS, 'table-column'): (self.s_table_table_column, None),
@@ -471,6 +475,8 @@ class ODF2XHTML(handler.ContentHandler):
             (TEXTNS, 'bookmark-ref'): (self.s_text_bookmark_ref, self.e_text_a),
             (TEXTNS, 'reference-ref'): (self.s_text_bookmark_ref, self.e_text_a),  # Added by Kovid
             (TEXTNS, 'bookmark-ref-start'): (self.s_text_bookmark_ref, None),
+            (TEXTNS, 'change'): (self.s_text_change, None),
+            (TEXTNS, 'deletion'): (self.s_text_deletion, self.e_text_deletion),
             (TEXTNS, 'h'): (self.s_text_h, self.e_text_h),
             (TEXTNS, 'illustration-index-source'): (self.s_text_x_source, self.e_text_x_source),
             (TEXTNS, 'line-break'): (self.s_text_line_break, None),
@@ -488,7 +494,7 @@ class ODF2XHTML(handler.ContentHandler):
             (TEXTNS, 'list-style'): (None, None),
             (TEXTNS, 'note'): (self.s_text_note, None),
             (TEXTNS, 'note-body'): (self.s_text_note_body, self.e_text_note_body),
-            (TEXTNS, 'note-citation'): (None, self.e_text_note_citation),
+            (TEXTNS, 'note-citation'): (self.s_ignorecont, self.e_text_note_citation),
             (TEXTNS, 'notes-configuration'): (self.s_ignorexml, None),
             (TEXTNS, 'object-index-source'): (self.s_text_x_source, self.e_text_x_source),
             (TEXTNS, 'p'): (self.s_text_p, self.e_text_p),
@@ -539,6 +545,11 @@ class ODF2XHTML(handler.ContentHandler):
         self.language = ''
         self.creator = ''
         self.data = []
+        self.image_title = ''
+        self.after_text_box = False  # see e_text_p()
+        self.anchor_data = []  # for the anchors of headings, see e_text_h()
+        self.deletion_stack = []
+        self.deleted_bookmarks = {}  # changed region id -> anchor ids of the bookmarks deleted in it
         self.tagstack = TagStack()
         self.htmlstack = []
         self.pstack = []
@@ -604,8 +615,10 @@ class ODF2XHTML(handler.ContentHandler):
     # Interface to parser
     # --------------------------------------------------
     def characters(self, content):
-        if self.processelem and self.processcont:
-            self.data.append(content)
+        if self.processelem:
+            self.anchor_data.append(content)
+            if self.processcont:
+                self.data.append(content)
 
     def startElementNS(self, name, qname, attrs):
         self.pstack.append((self.processelem, self.processcont))
@@ -669,6 +682,7 @@ class ODF2XHTML(handler.ContentHandler):
 
     def purgedata(self):
         self.data = []
+        self.anchor_data = []
 
     # -----------------------------------------------------------------------------
     #
@@ -679,24 +693,24 @@ class ODF2XHTML(handler.ContentHandler):
         """Get the title from the meta data and create a HTML <title>"""
         self.title = ''.join(self.data)
         # self.metatags.append('<title>{}</title>\n'.format(escape(self.title)))
-        self.data = []
+        self.purgedata()
 
     def e_dc_metatag(self, tag, attrs):
         """Any other meta data is added as a <meta> element"""
         self.metatags.append('<meta name="{}" content={}/>\n'.format(tag[1], quoteattr(''.join(self.data))))
-        self.data = []
+        self.purgedata()
 
     def e_dc_contentlanguage(self, tag, attrs):
         """Set the content language. Identifies the targeted audience"""
         self.language = ''.join(self.data)
         self.metatags.append(f'<meta http-equiv="content-language" content="{escape(self.language)}"/>\n')
-        self.data = []
+        self.purgedata()
 
     def e_dc_creator(self, tag, attrs):
         """Set the content creator. Identifies the targeted audience"""
         self.creator = ''.join(self.data)
         self.metatags.append(f'<meta http-equiv="creator" content="{escape(self.creator)}"/>\n')
-        self.data = []
+        self.purgedata()
 
     def s_custom_shape(self, tag, attrs):
         """A <draw:custom-shape> is made into a <div> in HTML which is then styled"""
@@ -790,7 +804,9 @@ class ODF2XHTML(handler.ContentHandler):
         anchor_type = parent.get((TEXTNS, 'anchor-type'))
         imghref = attrs[(XLINKNS, 'href')]
         imghref = self.rewritelink(imghref)
-        htmlattrs = {'alt': '', 'src': imghref}
+        style = self.styledict.get('.G-' + parent.get((DRAWNS, 'style-name'), '').replace('.', '_'), {})
+        is_decorative = 'true' in (style.get((DRAWNS, 'decorative')), style.get((LOEXTNS, 'decorative')))
+        htmlattrs = {'alt': '' if is_decorative else self.image_title, 'src': imghref}
         if self.generate_css:
             if anchor_type != 'char':
                 htmlattrs['style'] = 'display: block;'
@@ -1269,6 +1285,8 @@ dl.notes dd:last-of-type { page-break-after: avoid }
         """Bookmark definition"""
         name = attrs[(TEXTNS, 'name')]
         html_id = self.get_anchor(name)
+        if self.deletion_stack:
+            self.deletion_stack[-1][2].append(html_id)
         self.writedata()
         self.opentag('span', {'id': html_id})
         self.closetag('span', False)
@@ -1281,6 +1299,32 @@ dl.notes dd:last-of-type { page-break-after: avoid }
         self.writedata()
         self.opentag('a', {'href': html_id})
         self.purgedata()
+
+    def s_text_deletion(self, tag, attrs):
+        """Text deleted with tracked changes. It is converted like other content, so
+        that headings and lists are numbered as before, but nothing is written
+        """
+        self.deletion_stack.append((self._wfunc, self.currentnote, []))
+        self._wfunc = self._writenothing
+
+    def e_text_deletion(self, tag, attrs):
+        self._wfunc, num_of_notes, bookmarks = self.deletion_stack.pop()
+        for key in range(num_of_notes + 1, self.currentnote + 1):
+            del self.notedict[key]
+        self.currentnote = num_of_notes
+        region_id = self.tagstack.stackparent().get((TEXTNS, 'id'))
+        self.deleted_bookmarks[region_id] = bookmarks
+        self.purgedata()
+
+    def s_text_change(self, tag, attrs):
+        """The position of deleted text. Links to bookmarks in that text go here"""
+        bookmarks = self.deleted_bookmarks.pop(attrs.get((TEXTNS, 'change-id')), None)
+        if bookmarks:
+            self.writedata()
+            for html_id in bookmarks:
+                self.opentag('span', {'id': html_id})
+                self.closetag('span', False)
+            self.data = []  # self.anchor_data is still needed for headings
 
     def s_text_h(self, tag, attrs):
         """Headings start"""
@@ -1312,7 +1356,9 @@ dl.notes dd:last-of-type { page-break-after: avoid }
         if self.title == '':
             self.title = heading
         # Changed by Kovid
-        tail = ''.join(self.data)
+        # The anchors do not have the text before drawings that contain paragraphs. With the full
+        # text, links to a bookmark that has the same name could go to the heading
+        tail = ''.join(self.anchor_data)
         anchor = self.get_anchor(f'{outline}.{tail}')
         anchor2 = self.get_anchor(tail)  # Added by kovid to fix #7506
         self.opentag('a', {'id': anchor})
@@ -1518,6 +1564,7 @@ dl.notes dd:last-of-type { page-break-after: avoid }
                     htmlattrs['class'] = f'P-{c}'
         self.opentag(specialtag, htmlattrs)
         self.purgedata()
+        self.after_text_box = False
 
     def e_text_p(self, tag, attrs):
         """End Paragraph"""
@@ -1529,7 +1576,8 @@ dl.notes dd:last-of-type { page-break-after: avoid }
             if specialtag is None:
                 specialtag = 'p'
         self.writedata()
-        if not self.data:  # Added by Kovid
+        # A paragraph that has a box in its text is not empty, and a space after the box would be an empty line
+        if not self.data and not self.after_text_box:  # Added by Kovid
             # Give substance to empty paragraphs, as rendered by OOo
             self.writeout('&#160;')
         self.closetag(specialtag)
@@ -1548,7 +1596,7 @@ dl.notes dd:last-of-type { page-break-after: avoid }
         except Exception:
             c = 0
         if c > 0:
-            self.data.append('\u00a0' * c)
+            self.characters('\u00a0' * c)
 
     def s_text_span(self, tag, attrs):
         """The <text:span> element matches the <span> element in HTML. It is
@@ -1624,12 +1672,39 @@ dl.notes dd:last-of-type { page-break-after: avoid }
 
     def _walknode(self, node):
         if node.nodeType == Node.ELEMENT_NODE:
-            self.startElementNS(node.qname, node.tagName, node.attributes)
-            for c in node.childNodes:
-                self._walknode(c)
-            self.endElementNS(node.qname, node.tagName)
+            if node.qname == (DRAWNS, 'image'):
+                self.image_title = self._picture_title(node.parentNode)
+            # draw:a is a link around a drawing
+            is_drawing = node.qname[0] == DRAWNS and node.qname[1] != 'a'
+            if is_drawing and self.processelem and (node.getElementsByType(P) or node.getElementsByType(H)):
+                self._walk_drawing_with_paragraphs(node)
+            else:
+                self._walk_element(node)
         if node.nodeType in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE):
             self.characters(str(node))
+
+    def _walk_element(self, node):
+        self.startElementNS(node.qname, node.tagName, node.attributes)
+        for c in node.childNodes:
+            self._walknode(c)
+        self.endElementNS(node.qname, node.tagName)
+
+    def _walk_drawing_with_paragraphs(self, node):
+        """The paragraphs in a drawing discard all text collected before them, so keep that text"""
+        if node.attributes.get((TEXTNS, 'anchor-type')) == 'as-char':
+            self.writedata()
+            self.data = []
+            self._walk_element(node)
+            self.after_text_box = True
+        else:
+            # The drawing floats, so do not split the text around it
+            text_before, self.data = self.data, []
+            self._walk_element(node)
+            self.data = text_before + self.data
+
+    def _picture_title(self, frame):
+        titles = (x for x in frame.childNodes if getattr(x, 'qname', None) == (SVGNS, 'title'))
+        return ''.join(str(x).strip() for x in titles)
 
     def odf2xhtml(self, odffile):
         """Load a file and return the XHTML"""

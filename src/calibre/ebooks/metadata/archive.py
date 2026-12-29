@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2010, Kovid Goyal <kovid@kovidgoyal.net>
 
+import codecs
 import io
 import os
 from contextlib import closing
@@ -11,7 +12,7 @@ from calibre.customize import FileTypePlugin
 from calibre.utils.localization import _, canonicalize_lang
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
     from typing import TypedDict
 
     from calibre.ebooks.metadata.book.base import Metadata
@@ -43,9 +44,24 @@ if TYPE_CHECKING:
 
 
 def is_comic(list_of_names: Iterable[str]) -> bool:
-    extensions = {x.rpartition('.')[-1].lower() for x in list_of_names if '.' in x and x.lower().rpartition('/')[-1] != 'thumbs.db'}
-    comic_extensions = {'jpg', 'jpeg', 'png'}
-    return len(extensions - comic_extensions) == 0
+    from calibre.libunzip import comic_exts
+
+    has_pages = False
+    for path in list_of_names:
+        if not fname_ok(path):
+            continue
+        name = basename(path.replace('\\', '/')).lower()
+        if name in {'comicinfo.xml', 'metroninfo.xml', '.ds_store', 'desktop.ini'} or ('__MACOSX' in path and name.startswith('._')):
+            continue
+        ext = name.rpartition('.')[2]
+        if ext in {'acbf', 'sfv'}:  # comic metadata and checksums
+            continue
+        if ext not in comic_exts:
+            return False
+        # Match find_pages(), which also skips renamed __MACOSX folders.
+        if '__MACOSX' not in path:
+            has_pages = True
+    return has_pages
 
 
 def archive_type(stream: IO[bytes]) -> str | None:
@@ -220,6 +236,31 @@ class ArchiveExtract(FileTypePlugin):
             with closing(of):
                 of.write(zf.read(fname))
             return of.name
+
+
+def parse_comics_txt(raw: bytes) -> Iterator[tuple[str, str]]:
+    """
+    Yield (name, title) for every comic listed in the comics.txt file of a comic
+    collection (CBC). The title is empty if not specified.
+    """
+    is_utf16 = raw.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE))
+    for line in raw.decode('utf-16' if is_utf16 else 'utf-8-sig').splitlines():
+        line = line.strip()
+        if line:
+            name, title = line.partition(':')[::2]
+            yield name, title
+
+
+def first_comic_in_collection(raw_comics_txt: bytes, member_names: Iterable[str]) -> str:
+    """Return the name of the archive member for the first comic listed in comics.txt that is present in the collection"""
+    members = frozenset(member_names)
+    for name, title in parse_comics_txt(raw_comics_txt):
+        name = name.replace('\\', '/')
+        # For backwards compatibility, also accept names with # replaced by _
+        for candidate in (name, name.replace('#', '_')):
+            if candidate in members:
+                return candidate
+    raise ValueError('No comic listed in comics.txt was found in the comic collection')
 
 
 def get_comic_book_info(d: ComicBookInfo, mi: Metadata, series_index: str = 'volume') -> None:

@@ -5,8 +5,9 @@ import os
 from typing import TYPE_CHECKING, cast
 
 from calibre import prints
+from calibre.ebooks.metadata.book import TOP_LEVEL_IDENTIFIERS
 from calibre.ebooks.metadata.book.base import field_from_string
-from calibre.ebooks.metadata.book.serialize import read_cover
+from calibre.ebooks.metadata.book.serialize import metadata_from_client, read_cover
 from calibre.ebooks.metadata.meta import opf_cover_path
 from calibre.ebooks.metadata.opf import get_metadata
 from calibre.srv.changes import metadata
@@ -36,6 +37,8 @@ def implementation(db: Cache, notify_changes: Callable[[ChangeEvent], None] | No
         with db.write_lock:
             if not db.has_id(book_id):
                 return
+            if is_remote:
+                mi = metadata_from_client(mi, db.field_metadata)
             changed_ids = db.set_metadata(book_id, mi, force_changes=True, allow_case_change=False)
             if is_remote:
                 notify_changes(metadata(changed_ids))
@@ -45,6 +48,12 @@ def implementation(db: Cache, notify_changes: Callable[[ChangeEvent], None] | No
         with db.write_lock:
             if not db.has_id(book_id):
                 return
+            # mi.set() can set any attribute, including the internal ones, so
+            # only allow actual fields. title_sort is the alias main() sends,
+            # isbn and language are aliases other clients can use.
+            allowed = {key for key, m in settable_fields(db.field_metadata)} | {'title_sort', 'language'} | TOP_LEVEL_IDENTIFIERS
+            if not all(isinstance(field, str) and field in allowed for field, val in fvals):
+                raise ValueError('Cannot set unknown fields')
             mi = db.get_metadata(book_id)
             for field, val in fvals:
                 if field.endswith('_index'):
@@ -111,8 +120,7 @@ OPF file is applied first and then the specified fields override it.
     return parser
 
 
-def get_fields(dbctx: DBContext) -> Iterator[tuple[str, FieldMetadataDict]]:
-    fm = cast('FieldMetadata', dbctx.run('set_metadata', 'field_metadata'))
+def settable_fields(fm: FieldMetadata) -> Iterator[tuple[str, FieldMetadataDict]]:
     for key in sorted(fm.all_field_keys()):
         m = fm[key]
         if key not in {'formats', 'series_sort', 'ondevice', 'path', 'last_modified', 'id', 'size', 'pages', 'cover'} and m['is_editable'] and m['name']:
@@ -125,6 +133,10 @@ def get_fields(dbctx: DBContext) -> Iterator[tuple[str, FieldMetadataDict]]:
     c = fm['cover'].copy()
     c['datatype'] = 'text'
     yield 'cover', c
+
+
+def get_fields(dbctx: DBContext) -> Iterator[tuple[str, FieldMetadataDict]]:
+    return settable_fields(cast('FieldMetadata', dbctx.run('set_metadata', 'field_metadata')))
 
 
 def main(opts: Values, args: list[str], dbctx: DBContext) -> int:

@@ -5,7 +5,7 @@ import copy
 import os
 import re
 from typing import TYPE_CHECKING, cast
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from kgcss import RuleType
 from lxml import etree
@@ -68,6 +68,12 @@ def get_body(root: _Element) -> _Element | None:
     return root.find('h:body', namespaces=XPNSMAP)
 
 
+def has_text(text: str | None) -> bool:
+    # Only XML whitespace is insignificant, str.isspace() would also match
+    # characters such as non-breaking spaces, which must be preserved
+    return bool(text and text.strip(' \t\r\n'))
+
+
 def do_split(split_point: _Element, log: Log, before: bool = True) -> tuple[_ElementTree, _ElementTree]:
     """
     Split tree into a *before* and an *after* tree at ``split_point``.
@@ -108,6 +114,11 @@ def do_split(split_point: _Element, log: Log, before: bool = True) -> tuple[_Ele
     hit_split_point = False
     keep_descendants = False
     split_point_descendants = frozenset(split_point.iterdescendants())
+    # The text after an ancestor of the split point is also after the split
+    # point, so it must only be in Tree 2
+    for elem in XPath('ancestor::*[ancestor::h:body]')(split_point):
+        if has_text(elem.tail):
+            elem.tail = '\n'
     for elem in tuple(body.iterdescendants()):
         if elem is split_point:
             hit_split_point = True
@@ -133,6 +144,7 @@ def do_split(split_point: _Element, log: Log, before: bool = True) -> tuple[_Ele
             nix_element(elem)
 
     # Tree 2
+    body2.text = '\n'
     ancestors = frozenset(XPath('ancestor::*')(split_point2))
     for elem in tuple(body2.iterdescendants()):
         if elem is split_point2:
@@ -140,7 +152,7 @@ def do_split(split_point: _Element, log: Log, before: bool = True) -> tuple[_Ele
                 # Keep the split point element's tail, if it contains non-whitespace
                 # text
                 tail = elem.tail
-                if tail and not tail.isspace():
+                if has_text(tail):
                     parent = elem.getparent()
                     idx = parent.index(elem)
                     if idx == 0:
@@ -158,8 +170,6 @@ def do_split(split_point: _Element, log: Log, before: bool = True) -> tuple[_Ele
             elem.text = '\n'
         else:
             nix_element(elem, top=False)
-
-    body2.text = '\n'
 
     return tree, tree2
 
@@ -201,8 +211,7 @@ def split_at_body_children(tree: _ElementTree, split_points: Sequence[tuple[_Ele
         if idx is None:
             return None
         if not before:
-            tail = split_point.tail
-            if tail and not tail.isspace():
+            if has_text(split_point.tail):
                 # do_split() has special handling for this case
                 return None
             idx += 1
@@ -240,12 +249,48 @@ def split_at_body_children(tree: _ElementTree, split_points: Sequence[tuple[_Ele
     return split_range(work, 0, cuts)
 
 
+def split_anchor(fragment: str, anchors: Collection[str]) -> str:
+    # Match the literal id first, as in check_link_destination().
+    return fragment if fragment in anchors else unquote(fragment)
+
+
+def has_content(elem: _Element) -> bool:
+    # string() does not include the text of comments
+    if has_text(cast('str', elem.xpath('string()'))):
+        return True
+    tags = ('img', 'svg', 'math', 'video', 'audio', 'canvas', 'object', 'embed', 'iframe')
+    return bool(elem.xpath('descendant-or-self::*[{}]'.format(' or '.join(f'local-name()="{t}"' for t in tags))))
+
+
+def split_anchors(root1: _Element, root2: _Element, top_name: str, bottom_name: str) -> dict[str, str]:
+    """Map the anchors in the two halves of a split file to the name of the file
+    that links to them should point to"""
+    body = get_body(root1)
+    anchors = {'': top_name}
+    # Prefer ids over legacy named anchors
+    for expr, attr in (('//*[@id]', 'id'), ('//*[local-name()="a" and @name]', 'name')):
+        bottom = frozenset(cast('str', elem.get(attr)) for elem in root2.xpath(expr))
+        for elem in root1.xpath(expr):
+            anchor = cast('str', elem.get(attr))  # selected by the XPath expression
+            # A container spanning the split is present in both halves. It
+            # begins in the first file, unless only an empty shell of it is left
+            # there. <html>, <head> and <body> always belong to the first file.
+            if anchor not in bottom or body not in elem.iterancestors() or has_content(elem):
+                anchors.setdefault(anchor, top_name)
+        for anchor in bottom:
+            anchors.setdefault(anchor, bottom_name)
+    return anchors
+
+
 class SplitLinkReplacer:
     replaced: bool
     file_type: str
 
-    def __init__(self, base: str, bottom_anchors: Collection[str], top_name: str, bottom_name: str, container: Container) -> None:
+    def __init__(
+        self, base: str, bottom_anchors: Collection[str], top_name: str, bottom_name: str, container: Container, known_anchors: Collection[str] = ()
+    ) -> None:
         self.bottom_anchors, self.bottom_name = bottom_anchors, bottom_name
+        self.known_anchors = known_anchors or bottom_anchors
         self.container, self.top_name = container, top_name
         self.base = base
         self.replaced = False
@@ -257,7 +302,7 @@ class SplitLinkReplacer:
         if name != self.top_name:
             return url
         purl = urlparse(url)
-        if purl.fragment and unquote(purl.fragment) in self.bottom_anchors:
+        if purl.fragment and split_anchor(purl.fragment, self.known_anchors) in self.bottom_anchors:
             url = self.container.name_to_href(self.bottom_name, self.base) + '#' + purl.fragment
             self.replaced = True
         return url
@@ -303,8 +348,6 @@ def split(container: Container, name: str, loc_or_xpath: str | Sequence[int], be
         raise AbortError('Cannot split on the <body> tag')
     tree1, tree2 = do_split(split_point, container.log, before=before)
     root1, root2 = tree1.getroot(), tree2.getroot()
-    anchors_in_top = frozenset(root1.xpath('//*/@id')) | frozenset(root1.xpath('//*/@name')) | {''}
-    anchors_in_bottom = frozenset(root2.xpath('//*/@id')) | frozenset(root2.xpath('//*/@name'))
     base, ext = name.rpartition('.')[0::2]
     base = re.sub(r'_split\d+$', '', base)
     nname: str | None = None
@@ -315,6 +358,8 @@ def split(container: Container, name: str, loc_or_xpath: str | Sequence[int], be
     manifest_item = container.generate_item(nname, media_type=container.mime_map[name])
     # the href of a generated item always maps back to a name
     bottom_name = cast('str', container.href_to_name(manifest_item.get('href'), container.opf_name))
+
+    anchors = split_anchors(root1, root2, name, bottom_name)
 
     # Fix links in the split trees
     for r in (root1, root2):
@@ -327,22 +372,23 @@ def split(container: Container, name: str, loc_or_xpath: str | Sequence[int], be
                 fname = container.href_to_name(url, name)
             if fname == name:
                 purl = urlparse(url)
-                frag = unquote(purl.fragment)
-                if frag in anchors_in_top:
+                target = anchors.get(split_anchor(purl.fragment, anchors))
+                if target == name:
                     if r is root2:
                         a.set('href', f'{container.name_to_href(name, bottom_name)}#{purl.fragment}')
                     else:
                         a.set('href', '#' + purl.fragment)
-                elif frag in anchors_in_bottom:
+                elif target == bottom_name:
                     if r is root1:
                         a.set('href', f'{container.name_to_href(bottom_name, name)}#{purl.fragment}')
                     else:
                         a.set('href', '#' + purl.fragment)
 
     # Fix all links in the container that point to anchors in the bottom tree
+    anchors_in_bottom = frozenset(anchor for anchor, target in anchors.items() if target == bottom_name)
     for fname, media_type in container.mime_map.items():
         if fname not in {name, bottom_name}:
-            repl = SplitLinkReplacer(fname, anchors_in_bottom, name, bottom_name, container)
+            repl = SplitLinkReplacer(fname, anchors_in_bottom, name, bottom_name, container, anchors)
             container.replace_links(fname, repl)
 
     container.replace(name, root1)
@@ -400,12 +446,29 @@ def multisplit(container: Container, name: str, xpath: str, before: bool = True)
     return all_names[1:]
 
 
+def merged_fragment(fragment: str, anchor_map: Mapping[str, str], anchors: Collection[str]) -> str:
+    # As in check_link_destination(), try the literal id before decoding.
+    original = fragment if fragment in anchor_map else unquote(fragment)
+    target = anchor_map.get(original)
+    if target is None:
+        return fragment
+    # Keep the original spelling if possible. A literal id in another chapter
+    # can shadow the encoded spelling of the destination.
+    if target == original and (fragment == target or fragment not in anchors):
+        return fragment
+    # Not all code that reads links decodes fragments, so encode only if the link
+    # was encoded or the id itself looks encoded.
+    encoded = quote(target) if fragment != original or unquote(target) != target else target
+    return target if encoded in anchors else encoded
+
+
 class MergeLinkReplacer:
     replaced: bool
     file_type: str
 
-    def __init__(self, base: str, anchor_map: Mapping[str, Mapping[str, str]], master: str, container: Container) -> None:
+    def __init__(self, base: str, anchor_map: Mapping[str, Mapping[str, str]], master: str, container: Container, anchors: Collection[str]) -> None:
         self.container, self.anchor_map = container, anchor_map
+        self.anchors = anchors
         self.master = master
         self.base = base
         self.replaced = False
@@ -418,8 +481,7 @@ class MergeLinkReplacer:
         if amap is None:
             return url
         purl = urlparse(url)
-        frag = purl.fragment or ''
-        frag = amap.get(frag, frag)
+        frag = merged_fragment(purl.fragment, amap, self.anchors)
         url = self.container.name_to_href(self.master, self.base) + '#' + frag
         self.replaced = True
         return url
@@ -480,6 +542,7 @@ def merge_html(container: Container, names: Iterable[str], master: str, insert_p
     master_base = os.path.dirname(master)
     anchor_map: dict[str, dict[str, str]] = {n: {} for n in names if n != master}
     first_anchor_map: dict[str, str | None] = {}
+    local_links: list[tuple[_Element, str, dict[str, str]]] = []
 
     for name in names:
         if name == master:
@@ -492,9 +555,10 @@ def merge_html(container: Container, names: Iterable[str], master: str, insert_p
                 link = head.makeelement(XHTML('link'), rel='stylesheet', type='text/css', href=container.name_to_href(sheet, master))
                 container.insert_into_xml(head, link)
 
-        # Rebase links if master is in a different directory
+        # Keep explicit self-links pointing to the original file until we
+        # know its new anchors. A link to the master may have the same fragment.
         if os.path.dirname(name) != master_base:
-            container.replace_links(name, LinkRebaser(container, name, master))
+            container.replace_links(name, LinkRebaser(container, name, master, rename_self=False))
 
         root = p(name)
         assert isinstance(root, etree._Element)
@@ -518,7 +582,7 @@ def merge_html(container: Container, names: Iterable[str], master: str, insert_p
         amap = anchor_map[name]
         remove_name_attributes(root)
 
-        for elem in root.xpath('//*[@id]'):
+        for elem in XPath('./h:body//*[@id]')(root):
             val = elem.get('id')
             if not val:
                 continue
@@ -528,6 +592,7 @@ def merge_html(container: Container, names: Iterable[str], master: str, insert_p
                 amap[val] = nval
                 seen_anchors.add(nval)
             else:
+                amap[val] = val
                 seen_anchors.add(val)
 
         if 'id' not in first_child.attrib:
@@ -539,25 +604,30 @@ def merge_html(container: Container, names: Iterable[str], master: str, insert_p
             first_child.set('style', first_child.get('style', '') + '; page-break-before: always')
 
         amap[''] = cast('str', first_child.get('id'))  # the id is set above if missing
+        # Only the contents of the source body survive the merge.
+        for anchor in XPath('./@id | ./h:body/@id')(root):
+            amap[anchor] = amap['']
 
-        # Fix links that point to local changed anchors
-        for a in XPath('//h:a[starts-with(@href, "#")]')(root):
-            q = a.get('href')[1:]
-            if q in amap:
-                a.set('href', '#' + amap[q])
         rewrite_idrefs(root, lambda eid: amap.get(eid, eid))  # ruff: ignore[function-uses-loop-variable]
 
         for child in children:
             if isinstance(child, (str, bytes)):
                 add_text(master_body, child)
             else:
-                master_body.append(copy.deepcopy(child))
+                node = copy.deepcopy(child)
+                master_body.append(node)
+                for link in node.iter(XHTML('a')):
+                    if (href := link.get('href', '')).startswith('#'):
+                        local_links.append((link, href[1:], amap))
 
         container.remove_item(name, remove_from_guide=False)
 
-    # Fix all links in the container that point to merged files
+    # Resolve fragments once the ids of all the merged chapters are known.
+    for link, fragment, amap in local_links:
+        link.set('href', '#' + merged_fragment(fragment, amap, seen_anchors))
+
     for fname, media_type in container.mime_map.items():
-        repl = MergeLinkReplacer(fname, anchor_map, master, container)
+        repl = MergeLinkReplacer(fname, anchor_map, master, container, seen_anchors)
         container.replace_links(fname, repl)
 
     return first_anchor_map

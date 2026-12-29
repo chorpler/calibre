@@ -5,12 +5,15 @@ import http.client
 import json
 import os
 import time
+import zipfile
 from compression import zlib
 from io import BytesIO
 from typing import TYPE_CHECKING
 
+from calibre.ebooks.metadata.book.base import Metadata
 from calibre.ebooks.metadata.epub import get_metadata
 from calibre.ebooks.metadata.opf2 import OPF
+from calibre.ptempfile import TemporaryDirectory
 from calibre.srv.tests.base import LibraryBaseTest
 from calibre.utils.imghdr import identify
 from calibre.utils.resources import get_image_path as I
@@ -148,6 +151,37 @@ class ContentTest(LibraryBaseTest):
             conn.request('GET', f'/legacy/get/fmt1/1/{db.server_library_id}', headers={'User-Agent': b'Kindle/3\xff'})
             r = conn.getresponse()
             self.ae(r.status, http.client.OK), self.ae(r.read(), db.format(1, 'fmt1'))
+
+            db.add_format(1, 'KEPUB', BytesIO(P('quick_start/eng.epub', data=True)), run_hooks=False)
+            kobo4 = (
+                'Mozilla/5.0 (Linux; U; Android 2.0; en-us;) AppleWebKit/538.1 (KHTML, like Gecko) Version/4.0 Mobile Safari/538.1 (Kobo Touch 0388/4.38.23852)'
+            )
+            desktop = 'Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) QtWebEngine/6.5.2 Chrome/108.0.5359.220 Safari/537.36'
+            kobo6 = desktop + ' (eReader/0390/6.1.286258)'
+            for ua, fmt, ext in (
+                (kobo4, 'kepub', '.kepub.epub'),
+                (kobo6, 'kepub', '.kepub.epub'),
+                (desktop, 'kepub', '.kepub'),
+                (kobo4, 'epub', '.epub'),
+                (kobo6, 'epub', '.epub'),
+            ):
+                conn.request('GET', f'/get/{fmt}/1', headers={'User-Agent': ua})
+                r = conn.getresponse()
+                r.read()
+                self.ae(r.status, http.client.OK)
+                filename, encoded_filename = r.getheader('Content-Disposition').split('; ')[1:]
+                self.assertTrue(filename.endswith(f'_1{ext}"'), filename)
+                self.assertTrue(encoded_filename.endswith(f'_1{ext}'), encoded_filename)
+                for url in ('/mobile', f'/legacy/book/1/{db.server_library_id}'):
+                    conn.request('GET', url, headers={'User-Agent': ua})
+                    r = conn.getresponse()
+                    self.ae(r.status, http.client.OK)
+                    html = r.read().decode()
+                    self.assertIn(f'_1{ext}"', html)
+                    if url.startswith('/legacy/book/'):
+                        # Browsers prefer the download attribute to Content-Disposition
+                        self.assertIn(f'download="{db.field_for("title", 1)}{ext}"', html)
+            db.remove_formats({1: ('KEPUB',)})
 
             # Test that scriptable formats served inline are sandboxed
             db.add_format(1, 'HTML', BytesIO(b'<script>alert(1)</script>'), run_hooks=False)
@@ -314,7 +348,6 @@ class ContentTest(LibraryBaseTest):
         "Test the cache of thumbnails that is kept across server restarts"
         from unittest.mock import patch
 
-        from calibre.ptempfile import TemporaryDirectory
         from calibre.srv import content, thumbnail_cache
         from calibre.srv.content import IMMUTABLE_CACHE_CONTROL
         from calibre.srv.thumbnail_cache import ThumbnailDiskCache
@@ -460,7 +493,17 @@ class ContentTest(LibraryBaseTest):
         from calibre.srv.utils import is_recipe_fmt
         from calibre.utils.serialize import MSGPACK_MIME, msgpack_dumps
 
-        for fmt in ('recipe', 'RECIPE', 'original_recipe', 'downloaded_recipe', 'DOWNLOADED_RECIPE', 'original_downloaded_recipe', '.downloaded_recipe'):
+        bypasses = 'reoriginal_cipe', 'downloaded_reoriginal_cipe', 'x.recipe', 'x.downloaded_recipe', 'rec\u0131pe'
+        for fmt in (
+            'recipe',
+            'RECIPE',
+            'original_recipe',
+            'downloaded_recipe',
+            'DOWNLOADED_RECIPE',
+            'original_downloaded_recipe',
+            '.downloaded_recipe',
+            *bypasses,
+        ):
             self.assertTrue(is_recipe_fmt(fmt), fmt)
         for fmt in ('epub', 'original_epub', 'recipes', 'zip'):
             self.assertFalse(is_recipe_fmt(fmt), fmt)
@@ -476,7 +519,7 @@ class ContentTest(LibraryBaseTest):
                 r = conn.getresponse()
                 return r.status, r.read()
 
-            for fmt in ('recipe', 'original_recipe', 'downloaded_recipe', 'original_downloaded_recipe'):
+            for fmt in ('recipe', 'original_recipe', 'downloaded_recipe', 'original_downloaded_recipe', *bypasses):
                 data = json.dumps({
                     'changes': {'added_formats': [{'ext': fmt, 'data_url': 'data:application/octet-stream;base64,' + as_base64_bytes(b'x').decode()}]},
                     'loaded_book_ids': [1],
@@ -488,6 +531,16 @@ class ContentTest(LibraryBaseTest):
                 self.ae(status, http.client.OK, fmt)
                 self.assertIn('err', json.loads(raw), fmt)
                 self.assertNotIn(fmt.upper(), db.formats(1), fmt)
+
+            # Formats are removed before new ones are added, and nothing is
+            # removed if a new file cannot be read
+            db.add_format(1, 'TXT', BytesIO(b'old'), run_hooks=False)
+            url = 'data:text/plain;base64,' + as_base64_bytes(b'new').decode()
+            for data_url, expected_status, expected_data in ((None, http.client.BAD_REQUEST, b'old'), (url, http.client.OK, b'new')):
+                data = json.dumps({'changes': {'added_formats': [{'ext': 'txt', 'data_url': data_url}], 'removed_formats': ['TXT']}})
+                status, _ = request('/cdb/set-fields/1', data)
+                self.ae(status, expected_status)
+                self.ae(db.format(1, 'TXT'), expected_data)
 
             # A Content-Type that is not valid UTF-8 is a bad request, not a server error
             conn.request('POST', '/cdb/cmd/list/0', body=b'x', headers={'Content-Type': b'application/json\xff', **auth})
@@ -501,6 +554,11 @@ class ContentTest(LibraryBaseTest):
             data = json.dumps({'input_fmt': 'downloaded_recipe', 'output_fmt': 'epub', 'options': {}}).encode('utf-8')
             status, _ = request('/conversion/start/1', data)
             self.ae(status, http.client.FORBIDDEN)
+            for fmt in bypasses:
+                db.add_format(1, fmt, BytesIO(b'x'), run_hooks=False)
+                data = json.dumps({'input_fmt': fmt, 'output_fmt': 'epub', 'options': {}}).encode('utf-8')
+                status, _ = request('/conversion/start/1', data)
+                self.ae(status, http.client.FORBIDDEN, fmt)
             for path in ('/conversion/start/1', '/conversion/status/1'):
                 conn.request('GET', path, headers=auth)
                 r = conn.getresponse()
@@ -517,9 +575,172 @@ class ContentTest(LibraryBaseTest):
 
     # }}}
 
+    def test_cdb_export_requires_integer_id(self) -> None:  # {{{
+        "Test that export does not format whatever is sent in place of a book id into its error messages"
+        from calibre.utils.serialize import MSGPACK_MIME, msgpack_dumps
+
+        with self.create_server() as server:
+            conn = server.connect()
+            for action, extra in (('setup', ['all']), ('cover', []), ('fmt', ['TXT', '']), ('extra_file', ['data/x', ''])):
+                conn.request('POST', '/cdb/cmd/export/0', body=msgpack_dumps([action, 'not-an-id', *extra]), headers={'Content-Type': MSGPACK_MIME})
+                r = conn.getresponse()
+                self.ae(r.status, http.client.OK)
+                ans = json.loads(r.read())
+                self.assertIn('must be an integer', ans['err'], action)
+                self.assertNotIn('not-an-id', ans['err'], action)
+            conn.request('POST', '/cdb/cmd/export/0', body=msgpack_dumps(['setup', 1, 'all']), headers={'Content-Type': MSGPACK_MIME})
+            r = conn.getresponse()
+            self.assertNotIn(b'"err"', r.read())
+
+    # }}}
+
+    def test_server_paths_are_not_sent_to_readers(self) -> None:  # {{{
+        "Test that errors sent to users who cannot make changes contain no paths or tracebacks"
+        from unittest.mock import patch
+
+        from calibre.srv import books
+        from calibre.utils.serialize import MSGPACK_MIME, msgpack_dumps
+
+        class Failed(dict[str, tuple[bool, str]]):
+            def pop(self, *args: object) -> tuple[bool, str]:
+                return False, 'a traceback'
+
+        with self.create_server(auth=True, auth_mode='basic') as server:
+            um = server.handler.ctx.user_manager
+            um.add_user('writer', 'test')
+            um.add_user('reader', 'test', readonly=True)
+            db = server.handler.router.ctx.library_broker.get(None)
+            db.add_format(1, 'TXT', BytesIO(b'x'), run_hooks=False)
+            conn = server.connect()
+
+            def request(user: str, method: str, path: str, body: bytes = b'') -> dict[str, str]:
+                headers = {'Content-Type': MSGPACK_MIME, 'Authorization': 'Basic ' + as_base64_bytes(f'{user}:test').decode()}
+                conn.request(method, path, body=body, headers=headers)
+                r = conn.getresponse()
+                self.ae(r.status, http.client.OK)
+                return json.loads(r.read())
+
+            args = msgpack_dumps(['extra_file', 1, 'data/missing', ''])
+            for user in ('reader', 'writer'):
+                ans = request(user, 'POST', '/cdb/cmd/export/0', args)
+                self.assertNotIn('missing', ans['err'], user)
+                self.ae(bool(ans['tb']), user == 'writer')
+            with patch.object(books, 'failed_jobs', Failed()):
+                # The viewer only reports a failure if the traceback is not empty
+                self.assertTrue(request('writer', 'GET', '/book-manifest/1/TXT')['traceback'] == 'a traceback')
+                tb = request('reader', 'GET', '/book-manifest/1/TXT')['traceback']
+                self.assertTrue(tb)
+                self.assertNotIn('a traceback', tb)
+
+    # }}}
+
+    def test_records_from_clients_are_not_decoded(self) -> None:  # {{{
+        "Test that requests from content server clients never create metadata objects directly"
+        from calibre.utils.serialize import CANARY, MSGPACK_MIME, json_dumps, json_loads, msgpack_dumps, msgpack_loads
+
+        mi = Metadata('title')
+        mi.cover_data = 'jpeg', b'data'
+        # A negative type indexes the decoders from the end
+        negative = json.dumps({CANARY: -3, 'v': {'title': 'title'}})
+        for decoded in (
+            msgpack_loads(msgpack_dumps([[mi]]), decode_records=False)[0][0],
+            json_loads(json_dumps([[mi]]), decode_records=False)[0][0],
+            json_loads(negative, decode_records=False),
+        ):
+            self.assertIs(type(decoded), dict)
+            self.ae(decoded['title'], 'title')
+        self.ae(json_loads(json_dumps(mi), decode_records=False)['cover_data'], ('jpeg', b'data'))
+
+        # Commands that expect a record still work
+        mi = Metadata('title')
+        with self.create_server(local_write=True) as server:
+            conn = server.connect()
+            for args in (['opf', 1, mi], ['opf', 1, 'not a record']):
+                conn.request('POST', '/cdb/cmd/set_metadata/0', body=msgpack_dumps(args), headers={'Content-Type': MSGPACK_MIME})
+                r = conn.getresponse()
+                self.ae(r.status, http.client.OK)
+                self.ae(b'"err"' in r.read(), args[2] != mi)
+
+    # }}}
+
+    def test_clone_requires_write_access(self) -> None:  # {{{
+        "Test that only users who can make changes can clone a library, and that no paths or history are sent"
+        from calibre.utils.serialize import MSGPACK_MIME, msgpack_dumps, msgpack_loads
+
+        with self.create_server(auth=True, auth_mode='basic') as server:
+            um = server.handler.ctx.user_manager
+            um.add_user('writer', 'test')
+            um.add_user('reader', 'test', readonly=True)
+            db = server.handler.router.ctx.library_broker.get(None)
+            db.set_pref('gui_view_history', [(1, 'A title')])
+            conn = server.connect()
+
+            def clone(user: str) -> tuple[int, bytes]:
+                headers = {'Content-Type': MSGPACK_MIME, 'Accept': MSGPACK_MIME}
+                headers['Authorization'] = 'Basic ' + as_base64_bytes(f'{user}:test').decode()
+                conn.request('POST', '/cdb/cmd/clone/0', body=msgpack_dumps([]), headers=headers)
+                r = conn.getresponse()
+                return r.status, r.read()
+
+            self.ae(clone('reader')[0], http.client.FORBIDDEN)
+            status, raw = clone('writer')
+            self.ae(status, http.client.OK)
+            prefs, library_path = msgpack_loads(raw)['result']
+            self.ae(library_path, '')
+            self.assertNotIn('gui_view_history', prefs)
+            self.assertIn('field_metadata', prefs)
+            self.ae(len(db.pref('gui_view_history')), 1)
+
+    # }}}
+
+    def test_recipes_not_run_from_books(self) -> None:  # {{{
+        "Test that recipes are not run when converting or viewing books, no matter how they are disguised"
+        from calibre.ebooks.conversion.archives import unarchive
+        from calibre.ebooks.conversion.plumber import Plumber
+        from calibre.ebooks.oeb.iterator.book import extract_book
+        from calibre.utils.logging import DevNull
+
+        with TemporaryDirectory() as tdir:
+
+            def path(name: str) -> str:
+                return os.path.join(tdir, name)
+
+            def make_zip(name: str, *members: str) -> str:
+                with zipfile.ZipFile(path(name), 'w') as zf:
+                    for member in members:
+                        zf.writestr(member, '<p>test</p>')
+                return path(name)
+
+            def plumber(src: str, allow_recipes: bool) -> Plumber:
+                return Plumber(src, path('out.epub'), DevNull(), allow_recipes=allow_recipes)
+
+            for i, ext in enumerate(('recipe', 'downloaded_recipe', 'RECIPE')):
+                # Recipes in archives are ignored even when recipes are allowed
+                src = make_zip(f'{i}.zip', 'a.' + ext)
+                self.assertRaisesRegex(ValueError, 'Could not find an e-book', plumber, src, True)
+                self.assertRaisesRegex(ValueError, 'Could not find an e-book', extract_book, src, tdir, DevNull())
+                dest = path(f'x{i}')
+                os.mkdir(dest)
+                self.ae(unarchive(make_zip(f'm{i}.zip', 'a.' + ext, 'b.html'), dest), (os.path.join(dest, 'b.html'), 'html'))
+
+                src = path('b.original_' + ext)
+                with open(src, 'wb') as f:
+                    f.write(b'x')
+                self.ae(plumber(src, True).input_fmt, ext.lower())
+                self.assertRaisesRegex(ValueError, 'code execution', plumber, src, False)
+                self.assertRaisesRegex(ValueError, 'code execution', extract_book, src, tdir, DevNull())
+            # Only a leading original_ is removed
+            self.assertRaisesRegex(ValueError, 'No plugin to handle input format', plumber, path('c.reoriginal_cipe'), True)
+
+    # }}}
+
     def test_html_as_json(self) -> None:  # {{{
+        from lxml import html as lxml_html
+        from lxml.etree import Comment
+
         from calibre.ebooks.oeb.parse_utils import html5_parse
         from calibre.srv.render_book import html_as_json
+        from calibre_extensions.html_as_json import serialize
 
         def t(html: str, body_children: list[dict], nsmap: tuple[str, ...] = ('http://www.w3.org/1999/xhtml',)) -> None:
             root = html5_parse(html)
@@ -542,6 +763,18 @@ class ContentTest(LibraryBaseTest):
         t(f"<p id='{text}'>Peña", [{'n': 'p', 'x': 'Peña', 'a': [['id', text]]}])
         text = 'a' * (127 * 1024)
         t(f'<p>{text}<p>{text}', [{'n': 'p', 'x': text}, {'n': 'p', 'x': text}])
+
+        # A } in a name that is not in Clark notation is part of the name, not the end of a namespace
+        raw = serialize(lxml_html.fromstring('<p }=1 }a=2 b}c=3></p>'), Comment)
+        self.ae(json.loads(raw)['tree']['a'], [['}', '1'], ['}a', '2'], ['b}c', '3']])
+
+        # A namespace that is a prefix of an earlier one is a different namespace
+        root = lxml_html.fromstring('<p></p>')
+        root.set('{urn:ab}x', '1')
+        root.set('{urn:a}y', '2')
+        data = json.loads(serialize(root, Comment))
+        self.ae(data['ns_map'], ['urn:ab', 'urn:a'])
+        self.ae(data['tree']['a'], [['x', '1', 0], ['y', '2', 1]])
 
     # }}}
 
@@ -574,7 +807,6 @@ class ContentTest(LibraryBaseTest):
         from unittest.mock import patch
 
         from calibre import CurrentDir
-        from calibre.ptempfile import TemporaryDirectory
         from calibre.srv import books
 
         with (

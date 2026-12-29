@@ -132,6 +132,17 @@ def decode_is_multiple(fm: dict[str, object]) -> None:
         fm['is_multiple'] = im
 
 
+def disable_composite_evaluation(fm: dict[str, object]) -> None:
+    """
+    Must be called on custom column definitions read from book files, which are
+    untrusted. A composite column without a value evaluates its template when
+    accessed. The values of composite columns are computed by the library, so
+    there is never a need to evaluate the template from a file.
+    """
+    if fm.get('datatype') == 'composite' and fm.get('#value#') is None:
+        fm['#value#'] = ''
+
+
 class JsonCodec:
     def __init__(self, field_metadata: FieldMetadata | None = None) -> None:
         self.field_metadata = field_metadata or FieldMetadata()
@@ -198,6 +209,10 @@ class JsonCodec:
         try:
             book = book_class(prefix, cast('str', json_book.get('lpath')))  # device books always have an lpath
             for key, val in json_book.items():
+                # These would replace the internals of the book object or the
+                # column values, undoing disable_composite_evaluation()
+                if key == '_data' or key.startswith(('__', '#')):
+                    continue
                 meta = self.decode_metadata(key, val)
                 if key == 'user_metadata':
                     book.set_all_user_metadata(cast('dict[str, FieldMetadataDict]', meta))  # see decode_metadata()
@@ -221,6 +236,8 @@ class JsonCodec:
                     # encoded by datetime_to_string(), string_to_datetime() returns None for non-strings
                     fm['#value#'] = string_to_datetime(val) if isinstance(val, str) else None
                 decode_is_multiple(fm)
+                # metadata.calibre files on devices are untrusted as well
+                disable_composite_evaluation(fm)
             return um
         elif key in self.field_metadata:
             if self.field_metadata[key]['datatype'] == 'datetime':

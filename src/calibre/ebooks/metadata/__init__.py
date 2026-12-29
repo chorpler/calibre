@@ -265,7 +265,7 @@ def fmt_sidx(i: float | str | None, fmt: str = '%.2f', use_roman: bool = False) 
         return roman(int(i)) if use_roman else str(int(i))
     ans = fmt % i
     if '.' in ans:
-        ans = ans.rstrip('0')
+        ans = ans.rstrip('0').rstrip('.')
     return ans
 
 
@@ -493,10 +493,12 @@ def check_issn(issn: str | None) -> str | None:
     if not issn:
         return None
     issn = re.sub(r'[^0-9X]', '', issn.upper())
+    if len(issn) != 8:
+        return None
     try:
         digits = tuple(map(int, issn[:7]))
         products = [(8 - i) * d for i, d in enumerate(digits)]
-        check = 11 - sum(products) % 11
+        check = (11 - sum(products) % 11) % 11
         if (check == 10 and issn[7] == 'X') or check == int(issn[7]):
             return issn
     except Exception:
@@ -518,13 +520,34 @@ def format_isbn(isbn: str | None) -> str | None:
     return '-'.join((i[:3], i[3:5], i[5:9], i[9:12], i[12]))
 
 
+def strip_doi_punctuation(doi: str) -> str:
+    "Remove punctuation from the end of a DOI that belongs to the surrounding text"
+    # DOIs can contain brackets, so only closing brackets without a matching
+    # opening bracket are removed
+    brackets = {')': '(', ']': '[', '}': '{', '>': '<'}
+    unmatched = {closing: doi.count(closing) - doi.count(opening) for closing, opening in brackets.items()}
+    end = len(doi)
+    while end:
+        char = doi[end - 1]
+        if unmatched.get(char, 0) > 0:
+            unmatched[char] -= 1
+        elif char not in '.,;:"\'':
+            break
+        end -= 1
+    return doi[:end]
+
+
 def check_doi(doi: str | None) -> str | None:
     "Check if something that looks like a DOI is present anywhere in the string"
     if not doi:
         return None
-    doi_check = re.search(r'10\.\d{4}/\S+', doi)
-    if doi_check is not None:
-        return doi_check.group()
+    # The registrant code has four or more digits (for example 10.48550 is
+    # used by arXiv) and can have subdivisions, such as 10.1000.10. The
+    # lookbehinds prevent matching in the middle of a number or version string.
+    for match in re.finditer(r'(?<!\d)(?<!\d\.)10\.\d{4,9}(?:\.\d+)*/\S+', doi):
+        ans = strip_doi_punctuation(match.group())
+        if not ans.endswith('/'):
+            return ans
     return None
 
 

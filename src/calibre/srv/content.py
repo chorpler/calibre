@@ -297,16 +297,24 @@ def add_sandbox_headers(rd: RequestData, content_type: str) -> None:
         rd.outheaders['Content-Security-Policy'] = 'sandbox allow-scripts allow-downloads'
 
 
+def add_kobo_extension(rd: RequestData, fname: str, fmt: str) -> str:
+    """
+    The browser on Kobo devices only downloads KEPUB files if they are named .kepub.epub
+    """
+    if fmt.lower() == 'kepub':
+        ua = header_as_str(rd.inheaders.get('User-Agent', ''))
+        if 'Kobo Touch' in ua or '(eReader/' in ua:
+            fname = fname.replace('!', '_') + '.epub'
+    return fname
+
+
 def book_filename(rd: RequestData, book_id: int, mi: Metadata, fmt: str | None, as_encoded_unicode: bool = False) -> str:
     au = authors_to_string(mi.authors or [_('Unknown')])
     title = mi.title or _('Unknown')
     ext = (fmt or '').lower()
     fname = f'{title[:30]} - {au[:30]}_{book_id}.{ext}'
     fname = fname_for_content_disposition(fname, as_encoded_unicode)
-    if ext == 'kepub' and 'Kobo Touch' in header_as_str(rd.inheaders.get('User-Agent', '')):
-        fname = fname.replace('!', '_')
-        fname += '.epub'
-    return fname
+    return add_kobo_extension(rd, fname, ext)
 
 
 def book_fmt(ctx: Context, rd: RequestData, library_id: str, db: Cache, book_id: int, fmt: str) -> ETaggedFile:
@@ -808,6 +816,9 @@ def remove_data_files(ctx: Context, rd: RequestData, book_id: int, library_id: s
         relpaths = load_json_file(rd.request_body_file)
         if not isinstance(relpaths, list):
             raise TypeError('files to remove must be a list')
+        # The other files in the book folder cannot be removed with this
+        if not all(isinstance(x, str) and x.startswith(DATA_DIR_NAME + '/') for x in relpaths):
+            raise ValueError('only data files can be removed')
     except Exception as err:
         raise HTTPBadRequest(f'Invalid query: {err}')
 

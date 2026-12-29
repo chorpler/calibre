@@ -6,15 +6,59 @@ Read meta information from eReader pdb files.
 
 import re
 import struct
+import unicodedata
 from typing import IO, TYPE_CHECKING
 
 from calibre.ebooks.metadata import MetaInformation, authors_to_string
 from calibre.ebooks.pdb.ereader.reader132 import HeaderRecord
 from calibre.ebooks.pdb.header import PdbHeaderBuilder, PdbHeaderReader
+from calibre.utils.filenames import ascii_text
 from calibre.utils.localization import _
 
 if TYPE_CHECKING:
     from calibre.ebooks.metadata.book.base import Metadata
+
+
+def decode_metadata(raw: bytes) -> str:
+    # Older versions of calibre wrote the metadata as UTF-8
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        pass
+    else:
+        # Some cp1252 text is also valid UTF-8, for example an É followed by a
+        # non-breaking space or ® decodes to a lowercase IPA letter. A word in
+        # capitals ending in such a letter means the text is really cp1252.
+        if not re.search(r'[A-Z][\u0240-\u02af](?![^\W\d_])', text):
+            return text
+    return raw.decode('cp1252', 'replace')
+
+
+def encode_metadata(text: str) -> bytes:
+    # cp1252 has no combining characters, so compose them with their base letters
+    text = unicodedata.normalize('NFC', text)
+    try:
+        return text.encode('cp1252')
+    except UnicodeEncodeError:
+        pass
+    # Not representable in cp1252, so use an ASCII approximation
+    parts = []
+    for i, c in enumerate(text):
+        if not c.encode('cp1252', 'ignore'):
+            c = ascii_text(c)
+            # ascii_text() adds a space after each CJK character, which is only
+            # needed if a word follows
+            if not text[i + 1 : i + 2].isalnum():
+                c = c.removesuffix(' ')
+        parts.append(c)
+    return ''.join(parts).encode('cp1252', 'replace')
+
+
+def split_authors(raw: str) -> list[str]:
+    # The inverse of authors_to_string(). Unlike string_to_authors() this does
+    # not split single names that contain words such as "and" or "with"
+    authors = (x.strip().replace('\uffff', '&') for x in raw.replace('&&', '\uffff').split('&'))
+    return [x for x in authors if x]
 
 
 def get_cover(pheader: PdbHeaderReader, eheader: HeaderRecord) -> tuple[str, bytes | None]:
@@ -45,13 +89,12 @@ def get_metadata(stream: IO[bytes], extract_cover: bool = True) -> Metadata:
 
         if hr.compression in (2, 10) and hr.has_metadata == 1:
             try:
-                mdata = pheader.section_data(hr.metadata_offset)
-
-                mdata = mdata.decode('cp1252', 'replace').split('\x00')
-                mi.title = re.sub(r'[^a-zA-Z0-9 \._=\+\-!\?,\'\"]', '', mdata[0])
-                mi.authors = [re.sub(r'[^a-zA-Z0-9 \._=\+\-!\?,\'\"]', '', mdata[1])]
-                mi.publisher = re.sub(r'[^a-zA-Z0-9 \._=\+\-!\?,\'\"]', '', mdata[3])
-                mi.isbn = re.sub(r'[^a-zA-Z0-9 \._=\+\-!\?,\'\"]', '', mdata[4])
+                raw = pheader.section_data(hr.metadata_offset)
+                mdata = [re.sub(r'[\x00-\x1f\x7f]', '', x) for x in decode_metadata(raw).split('\x00')]
+                mi.title = mdata[0]
+                mi.authors = split_authors(mdata[1]) or [_('Unknown')]
+                mi.publisher = mdata[3]
+                mi.isbn = mdata[4]
             except Exception:
                 pass
 
@@ -97,9 +140,9 @@ def set_metadata(stream: IO[bytes], mi: Metadata) -> None:
     # Merge the metadata into the file
     file_mi = get_metadata(stream, False)
     file_mi.smart_update(mi)
-    sections[hr.metadata_offset] = (
+    sections[hr.metadata_offset] = encode_metadata(
         '{}\x00{}\x00{}\x00{}\x00{}\x00'.format(file_mi.title, authors_to_string(file_mi.authors), '', file_mi.publisher or '', file_mi.isbn or '')
-    ).encode('cp1252', 'replace')
+    )
 
     # Rebuild the PDB wrapper because the offsets have changed due to the
     # new metadata.

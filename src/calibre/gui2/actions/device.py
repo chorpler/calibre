@@ -19,7 +19,32 @@ if TYPE_CHECKING:
 
     from calibre.devices.interface import DevicePlugin
     from calibre.gui2.device import DeviceAction, DeviceMenu
+    from calibre.gui2.keyboard import Manager
     from calibre.gui2.ui import Main
+
+
+DEFAULT_EMAIL_SHORTCUT_NAME = 'Share/Connect Menu email default'
+
+
+def update_default_email_shortcut(keyboard: Manager, action: QAction | None) -> None:
+    name = DEFAULT_EMAIL_SHORTCUT_NAME
+    if action is None:
+        if name in keyboard.shortcuts:
+            keyboard.unregister_shortcut(name)
+            keyboard.finalize()
+        return
+    if name in keyboard.shortcuts:
+        keyboard.replace_action(name, action)
+    else:
+        keyboard.register_shortcut(
+            name,
+            _('Email to default email address'),
+            description=_('Send the selected books via email to the default email address'),
+            action=action,
+            group=ConnectShareAction.action_spec[0],
+            persist_shortcut=True,
+        )
+    keyboard.finalize()
 
 
 def local_url_for_content_server() -> str:
@@ -62,6 +87,7 @@ class ShareConnMenu(QMenu):  # {{{
 
     def __init__(self, parent: Main | None = None) -> None:
         QMenu.__init__(self, parent)
+        self.gui: Main | None = parent
         self.ip_text = ''
         mitem = self.addAction(QIcon.ic('devices/folder.png'), _('Connect to folder'))
         assert mitem is not None
@@ -138,6 +164,10 @@ class ShareConnMenu(QMenu):  # {{{
         assert control_smartdevice_action is not None
         control_smartdevice_action.setVisible(False)
 
+    def sync_default_email_shortcut(self, action: QAction | None) -> None:
+        if hasattr(self.gui, 'keyboard'):
+            update_default_email_shortcut(self.gui.keyboard, action)
+
     def build_email_entries(self, sync_menu: DeviceMenu) -> None:
         from calibre.gui2.device import DeviceAction
 
@@ -145,6 +175,7 @@ class ShareConnMenu(QMenu):  # {{{
             self.removeAction(ac)
         self.email_actions = []
         self.memory: list[DeviceAction] = []
+        default_email_action: DeviceAction | None = None
         opts = email_config().parse()
         if opts.accounts:
             self.email_to_menu = QMenu(_('Email to') + '...', self)
@@ -172,6 +203,7 @@ class ShareConnMenu(QMenu):  # {{{
                     self.addAction(ac)
                     self.email_actions.append(ac)
                     ac.a_s.connect(sync_menu.action_triggered)
+                    default_email_action = ac
                 action1.a_s.connect(sync_menu.action_triggered)
                 action2.a_s.connect(sync_menu.action_triggered)
             action1 = DeviceAction('choosemail:', False, False, 'mail.png', _('Select recipients'))
@@ -194,6 +226,7 @@ class ShareConnMenu(QMenu):  # {{{
             assert ac is not None
             self.email_actions.append(ac)
             ac.triggered.connect(self.setup_email)
+        self.sync_default_email_shortcut(default_email_action)
 
     def setup_email(self, *args: object) -> None:
         self.config_email.emit()

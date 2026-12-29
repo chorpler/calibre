@@ -6,6 +6,7 @@ from typing import IO, TYPE_CHECKING, cast
 from calibre import walk, xml_replace_entities
 from calibre.customize.conversion import InputFormatPlugin, OptionRecommendation
 from calibre.ebooks.conversion.plugins.archive_input import archive_file_data
+from calibre.ebooks.txt.encoding import decode_txt, detect_txt_encoding
 from calibre.utils.localization import _
 
 if TYPE_CHECKING:
@@ -44,54 +45,6 @@ def txtz_file_ext(path: str) -> str:
 
 def txtz_formatting_for_extension(file_ext: str) -> str | None:
     return TXTZ_FORMATTING_FOR_EXTENSION.get(file_ext.lower().lstrip('.'))
-
-
-BIG5_EXTENSIONS_ERROR_HANDLER = 'calibre-big5-extensions'
-
-
-def big5_extensions_error_handler(exc: UnicodeError) -> tuple[str, int]:
-    # uchardet reports Big5 for text that uses common Big5 extensions, such as
-    # Windows CP950 (e.g. 裏 and €) or Big5-HKSCS. Decode only the byte pairs that
-    # strict Big5 rejects, preferring HKSCS then CP950, which is how the WHATWG
-    # Big5 decoder used by browsers handles them. Valid Big5 bytes keep their
-    # existing Python big5 mappings.
-    if not isinstance(exc, UnicodeDecodeError):
-        raise exc
-    pair = exc.object[exc.start : exc.start + 2]
-    if len(pair) == 2:
-        for codec in ('big5hkscs', 'cp950'):
-            try:
-                return pair.decode(codec), exc.start + 2
-            except UnicodeDecodeError:
-                continue
-    return '\ufffd', exc.end
-
-
-def decode_txt(raw: bytes, encoding: str, autodetected: bool = False) -> str:
-    # Remove BOM from start of txt as its presence can confuse markdown
-    import codecs
-
-    if codecs.lookup(encoding).name.startswith(('utf-16', 'utf-32')):
-        # The UTF-16 and UTF-32 decoders need the BOM to detect the byte order
-        return raw.decode(encoding, 'replace').removeprefix('\ufeff')
-    for bom in (
-        codecs.BOM_UTF32_LE,
-        codecs.BOM_UTF32_BE,
-        codecs.BOM_UTF16_LE,
-        codecs.BOM_UTF16_BE,
-        codecs.BOM_UTF8,
-    ):
-        if raw.startswith(bom):
-            raw = raw[len(bom) :]
-            break
-    errors = 'replace'
-    if autodetected and codecs.lookup(encoding).name == 'big5':
-        try:
-            codecs.lookup_error(BIG5_EXTENSIONS_ERROR_HANDLER)
-        except LookupError:
-            codecs.register_error(BIG5_EXTENSIONS_ERROR_HANDLER, big5_extensions_error_handler)
-        errors = BIG5_EXTENSIONS_ERROR_HANDLER
-    return raw.decode(encoding, errors)
 
 
 class TXTInput(InputFormatPlugin):
@@ -217,7 +170,6 @@ class TXTInput(InputFormatPlugin):
         return html
 
     def convert(self, stream: IO[bytes], options: Values, file_ext: str, log: Log, accelerators: dict[str, str]) -> OEBBook:
-        from calibre.ebooks.chardet import detect
         from calibre.ebooks.conversion.preprocess import Dehyphenator, DocAnalysis
         from calibre.ebooks.txt.processor import (
             block_to_single_line,
@@ -254,10 +206,12 @@ class TXTInput(InputFormatPlugin):
                     file_ext = ext
                     with open(x, 'rb') as tf:
                         txt += tf.read() + b'\n\n'
-            if os.path.exists('metadata.opf'):
+            # The extension can be in any case, prefer the lowercase one
+            opf_names = sorted((x for x in os.listdir('.') if x.lower() == 'metadata.opf'), key=lambda x: x != 'metadata.opf')
+            if opf_names:
                 from calibre.utils.xml_parse import safe_xml_fromstring
 
-                with open('metadata.opf', 'rb') as mf:
+                with open(opf_names[0], 'rb') as mf:
                     raw = mf.read()
                 try:
                     root = safe_xml_fromstring(raw)
@@ -295,34 +249,16 @@ class TXTInput(InputFormatPlugin):
             ienc = options.input_encoding
             log.debug(f'Using user specified input encoding of {ienc}')
         else:
-            det_encoding = detect(txt[:4096])
-            det_encoding, confidence = det_encoding['encoding'], det_encoding['confidence']
-            if det_encoding and det_encoding.lower().replace('_', '-').strip() in (
-                'gb2312',
-                'chinese',
-                'csiso58gb231280',
-                'euc-cn',
-                'euccn',
-                'eucgb2312-cn',
-                'gb2312-1980',
-                'gb2312-80',
-                'iso-ir-58',
-            ):
-                # Microsoft Word exports to HTML with encoding incorrectly set to
-                # gb2312 instead of gbk. gbk is a superset of gb2312, anyway.
-                det_encoding = 'gbk'
-            ienc = det_encoding
-            log.debug(f'Detected input encoding as {ienc} with a confidence of {confidence * 100}%')
+            ienc = detect_txt_encoding(txt)
+            log.debug(f'Detected input encoding as {ienc}')
         if not ienc or ienc == 'ascii':
             ienc = 'utf-8'
             log.debug(f'No input encoding specified and could not auto detect using {ienc}')
         txt = decode_txt(txt, ienc, autodetected=not options.input_encoding)
 
-        # Replace entities
-        txt = xml_replace_entities(txt)
-
-        # Normalize line endings
-        txt = normalize_line_endings(txt)
+        # Normalize line endings and replace entities
+        original_txt = normalize_line_endings(txt)
+        txt = normalize_line_endings(xml_replace_entities(txt))
 
         # Determine the paragraph type of the document.
         if options.paragraph_type == 'auto':
@@ -337,6 +273,10 @@ class TXTInput(InputFormatPlugin):
         if options.formatting_type == 'auto':
             options.formatting_type = detect_formatting_type(txt)
             log.debug(f'Auto detected formatting as {options.formatting_type}')
+
+        if options.formatting_type == 'markdown':
+            # Markdown handles entities itself, and they are literal text in code
+            txt = original_txt
 
         if options.formatting_type == 'heuristic':
             options.enable_heuristics = True
@@ -467,6 +407,89 @@ def find_tests() -> unittest.TestSuite:
             self.assertEqual(txtz_formatting_for_extension('.textile'), 'textile')
             self.assertIsNone(txtz_formatting_for_extension('.txt'))
 
+        def test_txtz_opf_extension_case(self) -> None:
+            from pathlib import Path
+
+            from calibre.ebooks.conversion.plumber import Plumber
+            from calibre.ptempfile import TemporaryDirectory
+            from calibre.utils.logging import DevNull
+            from calibre.utils.zipfile import ZipFile
+
+            opf = '<package><text-formatting>textile</text-formatting></package>'
+            with TemporaryDirectory() as tdir:
+                src, dest = Path(tdir) / 'input.txtz', Path(tdir) / 'output.txt'
+                with ZipFile(str(src), 'w') as zf:
+                    zf.writestr('index.txt', 'h1. Heading')
+                    zf.writestr('metadata.OPF', opf)
+                Plumber(str(src), str(dest), DevNull()).run()
+                self.assertEqual(dest.read_text(encoding='utf-8').strip(), 'Heading')
+
+        def test_txt_unwrap_lines(self) -> None:
+            from calibre.ebooks.conversion.utils import HeuristicProcessor
+
+            unwrap = HeuristicProcessor().punctuation_unwrap
+            for line in ('The sea was calm', 'Η θάλασσα ήταν ήρεμη', 'ἐν τῇ θαλάσσῃ', 'הים היה שקט', 'הַיָּם הָיָה רָגוּעַ', 'كان البحر هادئًا،', 'دریا آرام بود'):
+                self.assertEqual(unwrap(5, f'{line}\n{line}', 'txt'), f'{line} {line}')
+            for line in ('هل كان البحر هادئا؟', 'سمندر پرسکون تھا۔', 'الفصل ٤', 'ــ المترجم ــ'):
+                self.assertEqual(unwrap(5, f'{line}\n{line}', 'txt'), f'{line}\n{line}')
+            # Chinese and Japanese lines are joined without a space
+            for line in ('海上風平浪靜', '海は穏やかだった、そして', '風很大，我們沿著河岸走'):
+                self.assertEqual(unwrap(5, f'{line}\n{line}', 'txt'), line + line)
+                self.assertEqual(unwrap(5, f'  {line}\n    {line}', 'txt'), f'  {line}{line}')
+                self.assertEqual(unwrap(5, f'<p>{line}</p>\n<p><i>{line}</i></p>', 'html'), f'<p>{line}<i>{line}</i></p>')
+            for line in ('海上風平浪靜（其一）', '本を読んだのて\u3099', 'ﾊﾝｶｸﾉﾓｼﾞﾃﾞｽ', 'アイヌ語のㇷ'):
+                self.assertEqual(unwrap(5, f'{line}\n{line}', 'txt'), line + line)
+                self.assertEqual(unwrap(5, f'{line}\u3000\n{line}', 'txt'), line + line)
+            # Lines much shorter than the longest ones are not hard wrapped
+            heading, long_line = '第一章重新回到那個夏天', '海上風平浪靜' * 5
+            for fmt, template in (('txt', '{}\n{}'), ('html', '<p><span class="a long class name">{}</span></p>\n<p>{}</p>')):
+                text = template.format(heading, long_line)
+                self.assertEqual(unwrap(5, text, fmt), text)
+            # An ideographic space indent starts a new paragraph
+            for fmt, text in (('txt', '海上風平浪靜\n\u3000\u3000海上風平浪靜'), ('html', '<p>海上風平浪靜</p>\n<p><i>\u3000海上風平浪靜</i></p>')):
+                self.assertEqual(unwrap(5, text, fmt), text)
+            h = HeuristicProcessor()
+            text = '<p>\u3000\u3000海</p>'
+            self.assertIn(text, h.strip_leading_paragraph_space(h.arrange_htm_line_endings(text)))
+            for line in ('海上風平浪靜。', '海は穏やかだった！', '他說：「走吧」'):
+                self.assertEqual(unwrap(5, f'{line}\n{line}', 'txt'), f'{line}\n{line}')
+
+        def test_txt_italicize_scene_breaks(self) -> None:
+            from calibre.ebooks.conversion.utils import HeuristicProcessor
+
+            italicize = HeuristicProcessor().markup_italicis
+            for expected in (
+                '* *',
+                '* * *',
+                '~ ~ ~',
+                '_ _ _',
+                '/ / /',
+                # Italicized text after a scene break
+                '*       *       *</p>\n<p>It was <i>late</i> now.',
+                '* * * *</p>\n<p><i>“No,”</i> he said.',
+                '* A footnote.</p>\n<p>* * *</p>\n<p>It was <i>late</i> now.',
+                # Omissions
+                'He wrote * * * that he was <i>ill</i> * * *, and <i>asked</i> for money.',
+                '“* * * these truths,” he wrote, “* * * are <i>self-evident</i>.”',
+                'He wrote * * * <i>“No,”</i> and left.',
+                # Omissions inside italicized text
+                '<i>He wrote * * * and left</i>.',
+                # No space after the break
+                '* * *It was late* now',
+                # A stray marker before a scene break
+                'A *footnote</p>\n<p>* * *</p>\n<p>Another* one.',
+            ):
+                expected = f'<p>One</p>\n<p>{expected}</p>'
+                self.assertEqual(italicize(expected.replace('<i>', '*').replace('</i>', '*')), expected)
+            for text, expected in (
+                ('_* * *_', '<i>* * *</i>'),
+                ('He wrote * * * _(again)_.', 'He wrote * * * <i>(again)</i>.'),
+                ('* * * *Late* now', '* * * <i>Late</i> now'),
+                ('*a / / / b*', '<i>a / / / b</i>'),
+                ('_a * * * b_', '<i>a * * * b</i>'),
+            ):
+                self.assertEqual(italicize(f'<p>One</p>\n<p>{text}</p>'), f'<p>One</p>\n<p>{expected}</p>')
+
         def test_txt_decode_bom(self) -> None:
             text = '\ufeffHello world.'
             for enc in ('utf-16-be', 'utf-16-le', 'utf-32-be', 'utf-32-le'):
@@ -475,6 +498,28 @@ def find_tests() -> unittest.TestSuite:
                 self.assertEqual(decode_txt(raw, enc.rpartition('-')[0]), 'Hello world.')
             self.assertEqual(decode_txt(text.encode('utf-8'), 'utf-8'), 'Hello world.')
             self.assertEqual(decode_txt(text.encode('utf-8'), 'cp1252'), 'Hello world.')
+
+        def test_detect_txt_encoding(self) -> None:
+            def t(text: str, enc: str = 'utf-8') -> None:
+                raw = text.encode(enc)
+                self.assertEqual(decode_txt(raw, detect_txt_encoding(raw), autodetected=True), text, enc)
+
+            # UTF-8 with only a few non-ASCII characters
+            text = 'The quick brown fox jumps over the lazy dog. ' * 40
+            for extra in ('it’s', 'café', '—', '🔥', '中文'):
+                t(f'{text}{extra}{text}')
+            t(text)
+            text = '話說天下大勢，分久必合，合久必分。' * 20
+            for enc in ('utf-8', 'big5', 'utf-16'):
+                t(text, enc)
+            t('Ça a été très agréable. ' * 20, 'cp1252')
+
+            # Slightly damaged UTF-8
+            raw = ('it’s ' * 8).encode('utf-8')
+            for damaged in (raw + b'\xff', raw + '’'.encode()[:-1]):
+                self.assertEqual(detect_txt_encoding(damaged), 'utf-8')
+            # A legacy encoding that ends like a truncated UTF-8 sequence
+            self.assertNotEqual(detect_txt_encoding(('The café was closé' * 20).encode('cp1252')), 'utf-8')
 
         def test_detected_big5_extensions(self) -> None:
             # 裏 and € are CP950 extensions, ‧ and ～ are valid Big5 bytes that keep

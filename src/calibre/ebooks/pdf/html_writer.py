@@ -11,6 +11,7 @@ from functools import lru_cache
 from itertools import count, repeat
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import urlparse
+from xml.sax.saxutils import escape
 
 from html5_parser import parse
 from lxml import etree
@@ -25,7 +26,7 @@ from qt.webengine import (
     QWebEngineUrlSchemeHandler,
 )
 
-from calibre import detect_ncpus, human_readable, prepare_string_for_xml
+from calibre import detect_ncpus, human_readable
 from calibre.constants import FAKE_HOST, FAKE_PROTOCOL, __appname__, __version__, ismacos, iswindows
 from calibre.ebooks.metadata.xmp import metadata_to_xmp_packet
 from calibre.ebooks.oeb.base import XHTML, XPath, rewrite_idrefs
@@ -170,6 +171,9 @@ def fix_fullscreen_images(container: ContainerBase) -> None:
 
 
 # Renderer {{{
+ATTRIBUTE_ENTITIES = {'"': '&quot;', "'": '&apos;'}
+
+
 class Container(ContainerBase):
     tweak_mode = True
     is_dir = True
@@ -644,11 +648,15 @@ def add_anchors_markup(root: _Element, uuid: str, anchors: Iterable[str]) -> Non
     # of Chromium report the location of the spanner and its descendants as
     # being on the first page, causing the anchors page to not be deleted.
     # See https://bugs.launchpad.net/calibre/+bug/2170285
+    # It must clear floats, as otherwise the part of a float that continues past
+    # the last page ends up on the anchors page and is lost with it.
     breaker = body.makeelement(
         XHTML('div'),
         style='display:block !important; page-break-before: always !important; break-before: always !important; column-span: all !important;'
-        ' height: 0 !important; margin: 0 !important; padding: 0 !important; border-width: 0 !important',
+        ' clear: both !important; height: 0 !important; margin: 0 !important; padding: 0 !important; border-width: 0 !important',
     )
+    # pdf-preprint.js uses this attribute to find these elements
+    breaker.set('data-calibre-pdf-anchors', '1')
     body.append(breaker)
     div = body.makeelement(
         XHTML('div'),
@@ -656,6 +664,7 @@ def add_anchors_markup(root: _Element, uuid: str, anchors: Iterable[str]) -> Non
         style='display:block !important; white-space: pre-wrap !important',
     )
     div.text = '\n\n'
+    div.set('data-calibre-pdf-anchors', '1')
     body.append(div)
     c = count()
 
@@ -1215,10 +1224,10 @@ def add_header_footer(
         template = template.replace('_TOP_LEVEL_SECTION_PAGENUM_', str(toplevel_pages_map[page_num - 1]))
         template = template.replace('_TOTAL_PAGES_', str(pages_in_doc))
         template = template.replace('_PAGENUM_', str(page_number_display_map[page_num]))
-        template = template.replace('_TITLE_', prepare_string_for_xml(pdf_metadata.title, True))
-        template = template.replace('_AUTHOR_', prepare_string_for_xml(pdf_metadata.author, True))
-        template = template.replace('_TOP_LEVEL_SECTION_', prepare_string_for_xml(cast('str', toplevel_toc_map[page_num - 1])))
-        template = template.replace('_SECTION_', prepare_string_for_xml(cast('str', page_toc_map[page_num - 1])))
+        template = template.replace('_TITLE_', escape(pdf_metadata.title, ATTRIBUTE_ENTITIES))
+        template = template.replace('_AUTHOR_', escape(pdf_metadata.author, ATTRIBUTE_ENTITIES))
+        template = template.replace('_TOP_LEVEL_SECTION_', escape(cast('str', toplevel_toc_map[page_num - 1])))
+        template = template.replace('_SECTION_', escape(cast('str', page_toc_map[page_num - 1])))
         template = template.replace('_WIDTH_PIXELS_', str(div_width_px))
         template = template.replace('_HEIGHT_PIXELS_', str(pt_to_px(height)))
         troot = parse(template, namespace_elements=True)

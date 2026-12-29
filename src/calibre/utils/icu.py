@@ -270,10 +270,18 @@ title_case = make_change_case_func(_icu.TITLE_CASE, 'title_case')
 
 
 def capitalize(x: str) -> str:
-    try:
-        return upper(x[0]) + lower(x[1:])
-    except IndexError, TypeError, AttributeError:
+    """
+    Title case the first character of x and lower case the rest. Note that the
+    title case form of a character is not always the same as its upper case form.
+    """
+    if not isinstance(x, str):
         return x
+    x = str.__str__(x)  # the C code does not accept subclasses of str
+    try:
+        return _icu.capitalize(x, _locale)
+    except NotImplementedError:
+        collator()  # sets _locale
+        return _icu.capitalize(x, _locale)
 
 
 swapcase = swap_case = _icu.swap_case

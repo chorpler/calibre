@@ -195,11 +195,28 @@ class HeuristicProcessor:
         for word in ITALICIZE_WORDS:
             html = re.sub(r'(?<=\s|>)' + re.escape(word) + r'(?=\s|<)', f'<i>{word}</i>', html)
 
+        # Scene breaks and omissions such as * * * are not italicized text. Hide
+        # their markers from the patterns by replacing them with noncharacters.
+        # A fourth or later marker that is attached to a word is not part of the
+        # run, as it starts italicized text.
+        markers = '*~/_'
+        hidden = '\ufdd0\ufdd1\ufdd2\ufdd3'
+        hide = str.maketrans(markers, hidden)
+        html = re.sub(
+            r'(?<![^\s>"“\'‘])([*~/_])(?:[^\S\n]+\1){2}(?:[^\S\n]+\1(?!["“\'‘]*\w))*',
+            lambda m: m.group().translate(hide),
+            html,
+        )
+
         search_text = re.sub(r'(?s)<head[^>]*>.*?</head>', '', html)
         search_text = re.sub(r'<[^>]*>', '', search_text)
+        # Italicized text cannot continue past a scene break on a line of its own
+        sections = re.split(rf'(?m)^[^\S\n]*[{hidden}](?:[^\S\n]+[{hidden}])+[^\S\n]*$', search_text)
         for pat in ITALICIZE_STYLE_PATS:
-            for match in re.finditer(pat, search_text):
+            for match in (m for section in sections for m in re.finditer(pat, section)):
                 ital_string = str(match.group('words'))
+                if not ital_string.strip():
+                    continue
                 # self.log.debug("italicising "+str(match.group(0))+"    with <i>"+ital_string+"</i>")
                 try:
                     html = re.sub(re.escape(str(match.group(0))), f'<i>{ital_string}</i>', html)
@@ -210,7 +227,7 @@ class HeuristicProcessor:
                     # the match was not a valid regular expression
                     continue
 
-        return html
+        return html.translate(str.maketrans(hidden, markers))
 
     def markup_chapters(self, html: str, wordcount: int, blanks_between_paragraphs: bool | None) -> str:
         """
@@ -487,7 +504,7 @@ class HeuristicProcessor:
         dehyphenate routine in a separate step
         """
 
-        def style_unwrap(match: re.Match[str]) -> str:
+        def style_unwrap(match: re.Match[str], sep: str = ' ') -> str:
             style_close = match.group('style_close') or ''
             style_open = match.group('style_open') or ''
             # Preserve the ids of removed tags, as they may be link targets,
@@ -498,11 +515,42 @@ class HeuristicProcessor:
                 start, end = match.span('style_open')
                 start, end = start - match.start(), end - match.start()
                 removed = removed[:start] + removed[end:]
-            return style_close + ' ' + anchors_for_ids(removed) + style_open
+            return style_close + sep + anchors_for_ids(removed) + style_open
 
         # define the pieces of the regex
+        greek = r'\u0390\u03ac-\u03ce\u1f00-\u1ffc'
+        # Letters and vowel marks, but no digits, full stops or tatweel (used to draw lines)
+        hebrew = r'\u05b0-\u05bc\u05c1\u05c2\u05c7\u05d0-\u05ea'
+        arabic = r'\u060c\u061b\u0620-\u063f\u0641-\u065f\u066e-\u06d3\u06d5'
+        letters = r'a-zა-ჰäëïöüàèìòùáćéíĺóŕńśúýźâêîôûçąężłıãõñæøþðßěľščťžňďřůёђєіїјљњћўџѣа-я' + greek + hebrew + arabic
         # (?<!\&\w{4});) is a semicolon not part of an entity
-        lookahead = '(?<=.{' + str(length) + r'}([a-zა-ჰäëïöüàèìòùáćéíĺóŕńśúýźâêîôûçąężłıãõñæøþðßěľščťžňďřůёђєіїјљњћўџѣа-я,:)\\IAß]|(?<!\&\w{4});))'
+        lookahead = '(?<=.{' + str(length) + r'}([' + letters + r',:)\\IAß]|(?<!\&\w{4});))'
+        # Chinese and Japanese ideographs, kana (including decomposed voicing marks), commas,
+        # colon, semicolon and closing parenthesis. These languages
+        # are written without spaces, so their lines are joined without one.
+        cjk = r'\u3005-\u3007\u3041-\u3096\u3099\u309a\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f'
+        cjk += r'\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f'
+        cjk += r'\u3001\uff09\uff0c\uff1a\uff1b'
+        cjk_lookahead = '(?<=.{' + str(length) + '}[' + cjk + '])'
+
+        def visible_line(text: str) -> str:
+            # The text of the last line or paragraph in text
+            if format == 'html':
+                text = re.sub(r'<[^>]*>', '', re.split(r'<(?:p|div|br)\b[^>]*>', text)[-1])
+            return text.strip()
+
+        # Text that is not hard wrapped has lines of very different lengths, so only join lines
+        # that are nearly as long as the longest ones, to avoid joining headings, lists, etc.
+        has_cjk = re.compile(f'[{cjk}]')
+        widths = sorted(len(line) for line in map(visible_line, content.split('\n')) if has_cjk.search(line))
+        min_cjk_width = int(0.8 * widths[round(0.9 * (len(widths) - 1))]) if widths else 0
+
+        def cjk_replace(match: re.Match[str]) -> str:
+            line_start = match.string.rfind('\n', 0, match.start()) + 1
+            if len(visible_line(match.string[line_start : match.start()])) < min_cjk_width:
+                return match.group()
+            return '' if format == 'txt' else style_unwrap(match, '')
+
         em_en_lookahead = '(?<=.{' + str(length) + '}[\u2013\u2014])'
         soft_hyphen = '\xad'
         line_ending = r'\s*(?P<style_close></(span|[iub])>)?(\s*</(p|div)>)?'
@@ -512,23 +560,31 @@ class HeuristicProcessor:
 
         if format == 'txt':
             unwrap_regex = lookahead + txt_line_wrap
+            # Also remove the indent of the next line, there is no space for it to collapse into.
+            # A line indented with ideographic spaces starts a new paragraph.
+            cjk_unwrap_regex = cjk_lookahead + txt_line_wrap.replace('\u0009', '\u0009|\u3000') + r'[ \t]*(?![ \t\n\u3000])'
             em_en_unwrap_regex = em_en_lookahead + txt_line_wrap
             shy_unwrap_regex = soft_hyphen + txt_line_wrap
         else:
             unwrap_regex = lookahead + line_ending + blanklines + line_opening
+            indented = r'(?!\s*(<(span|[iub])[^>]*>\s*)?\u3000)'
+            cjk_unwrap_regex = cjk_lookahead + line_ending + blanklines + line_opening.replace('[^>]*>', '[^>]*>' + indented, 1)
             em_en_unwrap_regex = em_en_lookahead + line_ending + blanklines + line_opening
             shy_unwrap_regex = soft_hyphen + line_ending + blanklines + line_opening
 
         unwrap = re.compile(f'{unwrap_regex}', re.UNICODE)
+        cjk_unwrap = re.compile(f'{cjk_unwrap_regex}', re.UNICODE)
         em_en_unwrap = re.compile(f'{em_en_unwrap_regex}', re.UNICODE)
         shy_unwrap = re.compile(f'{shy_unwrap_regex}', re.UNICODE)
 
         if format == 'txt':
             content = unwrap.sub(' ', content)
+            content = cjk_unwrap.sub(cjk_replace, content)
             content = em_en_unwrap.sub('', content)
             content = shy_unwrap.sub('', content)
         else:
             content = unwrap.sub(style_unwrap, content)
+            content = cjk_unwrap.sub(cjk_replace, content)
             content = em_en_unwrap.sub(style_unwrap, content)
             content = shy_unwrap.sub(style_unwrap, content)
 
@@ -563,14 +619,15 @@ class HeuristicProcessor:
         html = re.sub(r'\s*</(?P<tag>p|div)>', r'</\g<tag>' + '>\n', html)
         # Optionally keep non-breaking spaces at the start of paragraphs so that
         # fix_nbsp_indents() can convert them to indents
-        trailing_space = r'[^\S\u00a0]*' if keep_leading_nbsp else r'\s*'
+        # Ideographic spaces are kept as they are used to indent Chinese and Japanese paragraphs
+        trailing_space = r'[^\S\u00a0\u3000]*' if keep_leading_nbsp else r'[^\S\u3000]*'
         html = re.sub(r'\s*<(?P<tag>p|div)(?P<style>[^>]*)>' + trailing_space, r'\n<\g<tag>\g<style>' + '>', html)
         return html
 
     def strip_leading_paragraph_space(self, html: str) -> str:
         # Remove any spaces at the start of paragraphs that were kept by
         # arrange_htm_line_endings() but not converted to indents
-        return re.sub(r'<(?P<tag>p|div)(?P<style>[^>]*)>\s+', r'<\g<tag>\g<style>' + '>', html)
+        return re.sub(r'<(?P<tag>p|div)(?P<style>[^>]*)>[^\S\u3000]+', r'<\g<tag>\g<style>' + '>', html)
 
     def fix_nbsp_indents(self, html: str) -> str:
         txtindent = re.compile(r'<(?P<tagtype>p|div)(?P<formatting>(?:\s[^>]*)?)>\s*(?P<span>(<span[^>]*>\s*)+)?\s*(\u00a0){2,}', re.IGNORECASE)

@@ -15,6 +15,7 @@ from calibre import as_unicode
 from calibre.constants import in_develop_mode
 from calibre.customize.ui import available_input_formats
 from calibre.db.categories import category_display_order
+from calibre.db.utils import current_day
 from calibre.db.view import sanitize_sort_field_name
 from calibre.ebooks.metadata.book.render import resolve_default_author_link
 from calibre.srv.ajax import search_result
@@ -612,7 +613,10 @@ def more_books(ctx: Context, rd: RequestData) -> dict:
         raise HTTPBadRequest(f'Invalid query: {as_unicode(err)}')
     ans: dict = {}
     with db.safe_read_lock:
-        ans['search_result'] = search_result(ctx, rd, db, query, num, offset, sorts, orders, vl)
+        try:
+            ans['search_result'] = search_result(ctx, rd, db, query, num, offset, sorts, orders, vl)
+        except ParseException as err:
+            raise HTTPBadRequest(f'Invalid search expression: {as_unicode(err)}')
         mdata = ans['metadata'] = {}
         for book_id in ans['search_result']['book_ids']:
             data = book_as_json(db, book_id)
@@ -721,7 +725,16 @@ def tag_browser(ctx: Context, rd: RequestData) -> ETaggedDynamicOutput:
     db, library_id = get_library_data(ctx, rd)[:2]
     opts = categories_settings(rd.query, db, gst_container=tuple)
     vl = rd.query.get('vl') or ''
-    etag = json_dumps([db.last_modified().isoformat(), rd.username, library_id, vl, ctx.user_virtual_library(rd, db, vl), list(opts)])
+    # The books in a Virtual library can change with the date, see current_day()
+    etag = json_dumps([
+        db.last_modified().isoformat(),
+        current_day().isoformat(),
+        rd.username,
+        library_id,
+        vl,
+        ctx.user_virtual_library(rd, db, vl),
+        list(opts),
+    ])
     etag = hashlib.sha256(etag).hexdigest()
 
     def generate() -> str | bytes:

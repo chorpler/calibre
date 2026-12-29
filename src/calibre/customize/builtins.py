@@ -130,16 +130,20 @@ class ComicMetadataReader(MetadataReaderPlugin):
         return 'Read series number from volume or issue number. Default is volume, set this to issue to use issue number instead.'
 
     def get_metadata(self, stream: IO[bytes], type: str) -> Metadata:
-        if type == 'cbc':
+        is_collection = type == 'cbc'
+        if is_collection:
             from zipfile import ZipFile
 
+            from calibre.ebooks.metadata.archive import first_comic_in_collection
+
             zf = ZipFile(stream)
-            fcn = zf.open('comics.txt').read().decode('utf-8').splitlines()[0]
-            oname = getattr(stream, 'name', None)
+            fcn = first_comic_in_collection(zf.read('comics.txt'), zf.namelist())
             stream = zf.open(fcn)
+            # The name of a ZipExtFile is the name of the archive member, not a
+            # path on the filesystem. Clear it, otherwise the RAR reader will
+            # try to open it as a file relative to the current directory.
+            setattr(stream, 'name', '')
             type = fcn.split('.')[-1].lower()
-            if oname:
-                setattr(stream, 'name', oname)
         if hasattr(stream, 'seek') and hasattr(stream, 'tell'):
             pos = stream.tell()
             id_ = stream.read(3)
@@ -169,6 +173,10 @@ class ComicMetadataReader(MetadataReaderPlugin):
                 mi.smart_update(get_comic_metadata(stream, type, series_index=series_index))
             except Exception:
                 pass
+        if is_collection:
+            # The title and authors of one comic are not those of the collection
+            blank = MetaInformation(None, None)
+            mi.title, mi.authors = blank.title, blank.authors
         if ret is not None:
             path, data = ret
             ext = os.path.splitext(path)[1][1:]
@@ -527,7 +535,7 @@ class LRFMetadataWriter(MetadataWriterPlugin):
     def set_metadata(self, stream: IO[bytes], mi: Metadata, type: str) -> None:
         from calibre.ebooks.lrf.meta import set_metadata
 
-        set_metadata(stream, mi)
+        set_metadata(stream, mi, apply_null=self.apply_null, null_fields=self.null_fields)
 
 
 class MOBIMetadataWriter(MetadataWriterPlugin):
@@ -1193,6 +1201,12 @@ class ActionSortBy(InterfaceActionBase):
     description = _('Sort the list of books')
 
 
+class ActionReverseSort(InterfaceActionBase):
+    name = 'Reverse Sort'
+    actual_plugin = 'calibre.gui2.actions.sort:ReverseSortAction'
+    description = _('Reverse the current sort order')
+
+
 class ActionMarkBooks(InterfaceActionBase):
     name = 'Mark Books'
     actual_plugin = 'calibre.gui2.actions.mark_books:MarkBooksAction'
@@ -1319,6 +1333,7 @@ plugins += [
     ActionPickRandom,
     ActionEditToC,
     ActionSortBy,
+    ActionReverseSort,
     ActionMarkBooks,
     ActionEmbed,
     ActionTemplateTester,

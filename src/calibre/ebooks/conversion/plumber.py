@@ -22,7 +22,7 @@ from calibre.customize.ui import (
     run_plugins_on_postprocess,
     run_plugins_on_preprocess,
 )
-from calibre.ebooks.conversion.archives import ARCHIVE_FMTS, unarchive
+from calibre.ebooks.conversion.archives import ARCHIVE_FMTS, RECIPE_FMTS, unarchive
 from calibre.ebooks.conversion.preprocess import HTMLPreProcessor
 from calibre.ptempfile import PersistentTemporaryDirectory
 from calibre.utils.date import parse_date
@@ -139,6 +139,8 @@ class Plumber:
         for_regex_wizard: bool = False,
         view_kepub: bool = False,
         allow_local_jacket_images: bool = True,
+        allow_recipes: bool = True,
+        allow_extra_css_path: bool = True,
     ) -> None:
         """
         :param input: Path to input file.
@@ -146,6 +148,12 @@ class Plumber:
         :param allow_local_jacket_images: If False, images referenced via
             file:// URLs in the metadata (comments) are not embedded in the
             metadata jacket. Used when the metadata is not trusted.
+        :param allow_recipes: If False, a ValueError is raised if the input
+            file is a recipe, as recipes are python code. Used when the input
+            file is not trusted.
+        :param allow_extra_css_path: If False, the extra_css option is always
+            treated as CSS, never as the path to a file containing CSS. Used
+            when the options are not trusted.
         """
         if isinstance(input, bytes):
             input = input.decode(filesystem_encoding)
@@ -160,6 +168,7 @@ class Plumber:
         self.abort_after_input_dump = abort_after_input_dump
         self.override_input_metadata = override_input_metadata
         self.allow_local_jacket_images = allow_local_jacket_images
+        self.allow_extra_css_path = allow_extra_css_path
 
         # Pipeline options {{{
         # Initialize the conversion options that are independent of input and
@@ -970,7 +979,7 @@ class Plumber:
         input_fmt = os.path.splitext(self.input)[1]
         if not input_fmt:
             raise ValueError('Input file must have an extension')
-        input_fmt = input_fmt[1:].lower().replace('original_', '')
+        input_fmt = input_fmt[1:].lower().removeprefix('original_')
         if view_kepub and input_fmt.lower() == 'kepub':
             input_fmt = 'epub'
         self.archive_input_tdir = None
@@ -988,6 +997,9 @@ class Plumber:
                 if not input_fmt:
                     raise ValueError('Input file must have an extension')
                 input_fmt = input_fmt[1:].lower()
+        # Must be checked after the actual input format has been fully resolved
+        if not allow_recipes and input_fmt in RECIPE_FMTS:
+            raise ValueError('Processing recipe files is not allowed here, as they allow code execution')
 
         if os.path.exists(self.output) and os.path.isdir(self.output):
             output_fmt = 'oeb'
@@ -1451,7 +1463,7 @@ class Plumber:
             self.dump_oeb(self.oeb, out_dir)
             self.log('Structured HTML written to:', out_dir)
 
-        if self.opts.extra_css and os.path.exists(self.opts.extra_css):
+        if self.allow_extra_css_path and self.opts.extra_css and os.path.exists(self.opts.extra_css):
             with open(self.opts.extra_css, 'rb') as f:
                 self.opts.extra_css = f.read().decode('utf-8')
 

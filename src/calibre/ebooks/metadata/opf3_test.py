@@ -46,6 +46,7 @@ from calibre.ebooks.metadata.opf3 import (  # ruff: ignore[unused-import]
     set_comments,
     set_identifiers,
     set_languages,
+    set_last_modified,
     set_link_maps,
     set_pubdate,
     set_publisher,
@@ -64,7 +65,7 @@ from calibre.ebooks.oeb.polish.pretty import pretty_opf, pretty_xml_tree  # ruff
 from calibre.utils.xml_parse import safe_xml_fromstring
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from datetime import datetime
 
     from lxml.etree import _Element
@@ -223,6 +224,72 @@ class TestOPF3(unittest.TestCase):
         self.ae(titles(root), [('abc', 'main'), ('www', None)])
 
     # }}}
+
+    def test_title_and_author_text_nodes(self) -> None:
+        root = self.get_opf(
+            '<dc:title>Other title</dc:title>'
+            '<dc:title id="t" xml:lang="en"><!-- start -->North<!-- middle --> &amp; <?edit note?>South</dc:title>'
+            '<meta refines="#t" property="title-type">ma<!-- type -->in</meta>'
+            '<meta refines="#t" property="file-as">North<!-- note --> and South</meta>'
+            '<dc:title id="s">Part <?edit note?>One</dc:title>'
+            '<meta refines="#s" property="title-type">subtitle</meta>'
+            '<dc:creator id="a">Alex<!-- note --> Example</dc:creator>'
+            '<meta refines="#a" property="role" scheme="marc:relators">a<!-- role -->ut</meta>'
+            '<meta refines="#a" property="file-as">Example, <!-- name -->Alex</meta>'
+            '<dc:creator>Uncredited</dc:creator>'
+        )
+        prefixes, refines = read_prefixes(root), read_refines(root)
+        self.ae(read_title(root, prefixes, refines), 'North & South: Part One')
+        self.ae(read_title_sort(root, prefixes, refines), 'North and South')
+        self.ae(read_authors(root, prefixes, refines), [Author('Alex Example', 'Example, Alex')])
+        set_title(root, prefixes, refines, 'Replacement')
+        self.ae(read_title(root, prefixes, read_refines(root)), 'Replacement')
+        titles = XPath('./opf:metadata/dc:title')(root)
+        self.ae([''.join(t.itertext()) for t in titles], ['Other title', 'Replacement'])
+        self.ae(titles[1].get('id'), 't')
+        self.ae(titles[1].get('{http://www.w3.org/XML/1998/namespace}lang'), 'en')
+        self.ae(len(titles[1].xpath('comment()')), 2)
+        self.ae(len(titles[1].xpath('processing-instruction()')), 1)
+
+        # Some books include inline markup even though the field is plain text.
+        root = self.get_opf('<dc:title>Old <span>value</span> here</dc:title>')
+        set_title(root, read_prefixes(root), read_refines(root), 'New')
+        self.ae(read_title(root, read_prefixes(root), read_refines(root)), 'New')
+
+    def test_other_text_nodes(self) -> None:
+        def split(val: str) -> str:
+            return val[:2] + '<!-- c -->' + val[2:]
+
+        root = self.get_opf(
+            f'<dc:identifier>{split("isbn:9781250248626")}</dc:identifier>'
+            f'<dc:language>{split("fra")}</dc:language>'
+            f'<dc:publisher>{split("Publisher")}</dc:publisher>'
+            f'<dc:subject>{split("One, Two")}</dc:subject>'
+            f'<dc:description>{split("Comments")}</dc:description>'
+            f'<dc:date>{split("2001-02-03")}</dc:date>'
+            f'<dc:contributor opf:role="bkp">{split("Producer")}</dc:contributor>'
+            f'<meta property="calibre:rating">{split("3.5")}</meta>'
+            f'<meta id="c" property="belongs-to-collection">{split("Series")}</meta>'
+            '<meta refines="#c" property="collection-type">series</meta>'
+            '<meta property="dcterms:modified">Old<span>value</span> here</meta>'
+        )
+
+        def read[T](reader: Callable[..., T]) -> T:
+            return reader(root, read_prefixes(root), read_refines(root))
+
+        self.ae(dict(read(read_identifiers)), {'isbn': ['9781250248626']})
+        self.ae(read(read_languages), ['fra'])
+        self.ae(read(read_publisher), 'Publisher')
+        self.ae(read(read_tags), ['One', 'Two'])
+        self.ae(read(read_comments), 'Comments')
+        self.ae(read(read_pubdate).year, 2001)
+        self.ae(read(read_book_producers), ['Producer'])
+        self.ae(read(read_rating), 3.5)
+        self.ae(read(read_series), ('Series', 1.0))
+        set_last_modified(root, read_prefixes(root), read_refines(root))
+        meta = XPath('./opf:metadata/opf:meta[@property="dcterms:modified"]')(root)[0]
+        self.ae(len(meta), 0)
+        self.assertIsNotNone(read(read_last_modified))
 
     def test_languages(self) -> None:  # {{{
         def rl(root: _Element) -> list[str]:
@@ -402,6 +469,18 @@ class TestOPF3(unittest.TestCase):
         self.ae(5, rt(root))
         self.ae(1, st(root, 1))
 
+        for rating in (None, 0):
+            root = self.get_opf('<meta name="calibre:rating" content="3"/><meta property="calibre:rating">5</meta>')
+            mi = read_metadata(root)
+            mi.rating = rating
+            apply_metadata(root, mi, null_fields=('tags',))
+            self.ae(5, rt(root))
+            apply_metadata(root, mi, null_fields=('rating',))
+            self.assertIsNone(rt(root))
+            self.ae(7, st(root, 7))
+            apply_metadata(root, mi, apply_null=True)
+            self.assertIsNone(rt(root))
+
     # }}}
 
     def test_series(self) -> None:  # {{{
@@ -421,6 +500,104 @@ class TestOPF3(unittest.TestCase):
         )
         self.ae(('yyy', 2.1), rt(root))
         self.ae(('zzz', 3.3), st(root, 'zzz', 3.3))
+
+    def test_series_collections(self) -> None:
+        other = (
+            '<meta property="belongs-to-collection">Book club</meta>'
+            '<meta id="box" property="belongs-to-collection">Box set</meta>'
+            '<meta refines="#box" property="collection-type">set</meta>'
+            '<meta refines="#box" property="group-position">7</meta>'
+            '<meta id="parent" refines="#box" property="belongs-to-collection">Parent series</meta>'
+            '<meta refines="#parent" property="collection-type">series</meta>'
+        )
+        series = (
+            '<meta id="s" property="belongs-to-collection">A series</meta>'
+            '<meta refines="#s" property="collection-type">series</meta>'
+            '<meta refines="#s" property="dcterms:identifier">urn:example:one</meta>'
+            '<meta id="set" refines="#s" property="belongs-to-collection">A collection of series</meta>'
+            '<meta refines="#set" property="collection-type">set</meta>'
+        )
+        root = self.get_opf(other + series)
+
+        def collections() -> list[str]:
+            return root.xpath('//*[@property="belongs-to-collection"]/text()')
+
+        others = ['Book club', 'Box set', 'Parent series']
+        mi = read_metadata(root)
+        self.ae((mi.series, mi.series_index), ('A series', 1))
+        mi.title = 'New title'
+        apply_metadata(root, mi)
+        self.ae(collections(), others + ['A series', 'A collection of series'])
+        self.assertFalse(root.xpath('//*[@refines="#s" and @property="group-position"]'))
+        for index in (2.5, 3):
+            mi.series_index = index
+            apply_metadata(root, mi)
+            self.ae(read_metadata(root).series_index, index)
+            self.ae(root.xpath('//*[@refines="#s" and @property="dcterms:identifier"]/text()'), ['urn:example:one'])
+            self.ae(root.xpath('//*[@refines="#box" and @property="group-position"]/text()'), ['7'])
+
+        mi.series = 'A Series'
+        apply_metadata(root, mi)
+        self.ae(collections(), others + ['A Series', 'A collection of series'])
+        self.ae(root.xpath('//*[@refines="#s" and @property="dcterms:identifier"]/text()'), ['urn:example:one'])
+
+        mi.series = 'Another series'
+        apply_metadata(root, mi)
+        self.ae(collections(), others + ['Another series'])
+        self.assertFalse(root.xpath('//*[@refines="#s" or @refines="#set"]'))
+        mi.series = None
+        apply_metadata(root, mi, null_fields=('series',))
+        self.ae(collections(), others)
+        self.assertIsNone(read_metadata(root).series)
+
+    def test_multiple_series(self) -> None:
+        raw = (
+            '<meta property="belongs-to-collection" id="id">First</meta>'
+            '<meta refines="#id" property="collection-type">series</meta>'
+            '<link rel="authority" id="ref" refines="#id" href="https://example.org/first"/>'
+            '<meta property="display-seq" refines="#ref">1</meta>'
+            '<meta property="belongs-to-collection" id="b">Second</meta>'
+            '<meta refines="#b" property="collection-type">series</meta>'
+            '<meta refines="#b" property="dcterms:identifier">urn:example:two</meta>'
+            '<link rel="authority" refines="#b" href="https://example.org/second"/>'
+        )
+        for series, names in (('New', ['New', 'Second']), ('Second', ['Second']), (None, [])):
+            with self.subTest(series=series):
+                root = self.get_opf(raw)
+                set_series(root, read_prefixes(root), read_refines(root), series, 4)
+                self.ae(root.xpath('//*[@property="belongs-to-collection"]/text()'), names)
+                self.ae(read_metadata(root).series, series)
+                self.assertFalse(root.xpath('//*[@id="ref" or @refines="#ref"]'))
+                if series:
+                    self.ae(read_metadata(root).series_index, 4)
+                    self.ae(root.xpath('//*[@refines="#b" and @property="dcterms:identifier"]/text()'), ['urn:example:two'])
+                    self.ae(root.xpath('//*[@refines="#b"]/@href'), ['https://example.org/second'])
+                else:
+                    self.assertFalse(root.xpath('//*[@refines]'))
+
+        # Updating the displayed series leaves a second one alone
+        root = self.get_opf(raw)
+        for index in (1, 3):
+            set_series(root, read_prefixes(root), read_refines(root), 'First', index)
+            self.ae(read_series(root, read_prefixes(root), read_refines(root)), ('First', index))
+            self.ae(root.xpath('//*[@property="belongs-to-collection"]/text()'), ['First', 'Second'])
+            self.assertTrue(root.xpath('//*[@id="ref"]'))
+            self.assertFalse(root.xpath('//*[@refines="#b" and @property="group-position"]'))
+
+    def test_series_refining_other_element(self) -> None:
+        root = self.get_opf(
+            '<dc:identifier id="i">calibre:1</dc:identifier>'
+            '<meta id="s" refines="#i" property="belongs-to-collection">A series</meta>'
+            '<meta refines="#s" property="collection-type">series</meta>'
+        )
+        mi = read_metadata(root)
+        self.ae(mi.series, 'A series')
+        # Replacing both the series and the element it refines must not fail
+        mi.series, mi.application_id = 'Another series', 2
+        apply_metadata(root, mi)
+        mi = read_metadata(root)
+        self.ae((mi.series, mi.application_id), ('Another series', '2'))
+        self.ae(root.xpath('//*[@property="belongs-to-collection"]/text()'), ['Another series'])
 
     # }}}
 

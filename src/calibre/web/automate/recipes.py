@@ -227,15 +227,21 @@ class State:
         limit is exceeded rather than deadlocking on one of them.
         """
         async with self.tab_lock:
-            live = [s for s in self.sessions.values() if s.page is not None]
+            # A tab that has already closed, for example because it crashed, is
+            # replaced rather than reused, so it does not take up a slot
+            live = [s for s in self.sessions.values() if s.page is not None and not s.page.closed]
+            live_count = len(live)
+            if keep not in live:
+                # keep is about to get a new tab, which needs a slot of its own
+                live_count += 1
             for session in live:
-                if len(live) <= self.max_tabs:
+                if live_count <= self.max_tabs:
                     break
                 if session is keep or session.busy:
                     continue
                 debug(f'Closing the idle camoucat tab of session {session.session_id} to stay within {self.max_tabs} tabs')
                 await session.close()
-                live.remove(session)
+                live_count -= 1
 
     async def page_for(self, session: Session, timeout: float) -> Page:
         """The session's tab, created, or put back, if it does not have one."""

@@ -8,9 +8,22 @@ import io
 import os
 import re
 from copy import deepcopy
+from html import unescape
+from typing import TYPE_CHECKING
 
 from calibre import my_unichr, prepare_string_for_xml
 from calibre.ebooks.metadata.toc import TOC
+
+if TYPE_CHECKING:
+    import unittest
+
+    from calibre.ebooks.oeb.base import Manifest
+    from calibre.ebooks.oeb.stylizer import Stylizer
+
+
+# Stands in for double quotes in TOC titles, which are themselves stored in
+# double quotes while the PML is being processed
+TITLE_QUOTE = '\x02'
 
 
 class PML_HTMLizer:
@@ -154,7 +167,7 @@ class PML_HTMLizer:
         self.state = {}
         # toc consists of a tuple
         # (level, (href, id, text))
-        self.toc: list[tuple[int | str, tuple[str, str, str]]] = []
+        self.toc: list[tuple[str, tuple[str, str, str]]] = []
         self.file_name = ''
 
     def prepare_pml(self, pml: str) -> str:
@@ -198,23 +211,25 @@ class PML_HTMLizer:
 
         # Replace \\a and \\U with either the unicode character or the entity.
         pml = re.sub(r'\\a(?P<num>\d{3})', lambda match: '&#{};'.format(match.group('num')), pml)
-        pml = re.sub(r'\\U(?P<num>[0-9a-f]{4})', lambda match: '{}'.format(my_unichr(int(match.group('num'), 16))), pml)
+        pml = re.sub(r'\\U(?P<num>[0-9a-fA-F]{4})', lambda match: '{}'.format(my_unichr(int(match.group('num'), 16))), pml)
 
         pml = prepare_string_for_xml(pml)
 
         return pml
 
     def strip_pml(self, pml: str) -> str:
-        pml = re.sub(r'\\C\d=".*"', '', pml)
-        pml = re.sub(r'\\Fn=".*"', '', pml)
-        pml = re.sub(r'\\Sd=".*"', '', pml)
-        pml = re.sub(r'\\.=".*"', '', pml)
+        pml = re.sub(r'\\C\d="[^"]*"', '', pml)
+        pml = re.sub(r'\\Fn="[^"]*"', '', pml)
+        pml = re.sub(r'\\Sd="[^"]*"', '', pml)
+        pml = re.sub(r'\\.="[^"]*"', '', pml)
         pml = re.sub(r'\\X\d', '', pml)
         pml = re.sub(r'\\S[pbd]', '', pml)
         pml = re.sub(r'\\Fn', '', pml)
-        pml = re.sub(r'\\a\d\d\d', '', pml)
-        pml = re.sub(r'\\U\d\d\d\d', '', pml)
-        pml = re.sub(r'\\.', '', pml)
+        # The \\a and \\U character codes are left in place, to be decoded along
+        # with the rest of the document. Except for the double quote, which
+        # would end the quoted title early.
+        pml = re.sub(r'"|\\a034|\\U0022', TITLE_QUOTE, pml)
+        pml = re.sub(r'\\(?!a\d{3}|U[0-9a-fA-F]{4}).', '', pml)
         pml = pml.replace('\r\n', ' ')
         pml = pml.replace('\n', ' ')
         pml = pml.replace('\r', ' ')
@@ -598,7 +613,7 @@ class PML_HTMLizer:
                         # inside of ="" so we don't have do special processing
                         # for C.
                         t = ''
-                        level = 0
+                        level = '0'
                         if c in 'XC':
                             level = line.read(1)
                         id = f'pml_toc-{len(self.toc)}'
@@ -610,7 +625,8 @@ class PML_HTMLizer:
                         if not value or value == '':
                             text = t
                         else:
-                            self.toc.append((level, (os.path.basename(self.file_name), id, value)))
+                            # The PML was XML escaped, TOC titles are plain text
+                            self.toc.append((level, (os.path.basename(self.file_name), id, unescape(value).replace(TITLE_QUOTE, '"'))))
                             text = f'{t}<span id="{id}"></span>'
                     elif c == 'm':
                         empty = False
@@ -781,3 +797,159 @@ def footnote_to_html(id: str, pml: str) -> str:
 
 def sidebar_to_html(id: str, pml: str) -> str:
     return footnote_sidebar_to_html('sb', id, pml)
+
+
+def find_tests() -> unittest.TestSuite:
+    import io
+    import unittest
+    from optparse import Values
+    from unittest.mock import patch
+
+    from calibre import CurrentDir
+    from calibre.ebooks.conversion.plugins.pml_input import PMLInput
+    from calibre.ebooks.metadata.opf2 import OPF
+    from calibre.ebooks.pml import U_CHARS, unipmlcode
+    from calibre.ebooks.pml.pmlml import PMLMLizer, curl_quotes
+    from calibre.ptempfile import TemporaryDirectory
+    from calibre.utils.logging import Log
+    from calibre.utils.zipfile import ZipFile
+
+    class PMLInputTest(unittest.TestCase):
+        def test_pml_unicode_codes(self) -> None:
+            # PML Output writes the codes in upper case
+            for char in map(chr, U_CHARS):
+                code = unipmlcode(char)
+                self.assertEqual(pml_to_html(f'a{code}b'), f'<p>a{char}b</p>')
+                self.assertEqual(pml_to_html(f'a\\U{code[2:].lower()}b'), f'<p>a{char}b</p>')
+            # Accented Greek is not replaced by question marks
+            self.assertNotIn('?', ''.join(map(unipmlcode, '\u0386\u03ac\u03ad\u03cc\u03ce\u0390\u03ca\u1f00\u1ff6')))
+            # Only four digits are part of the code
+            self.assertEqual(pml_to_html('\\U05D0bad'), '<p>\u05d0bad</p>')
+
+        def test_pml_toc_titles(self) -> None:
+            def titles(pml: str) -> list[str]:
+                hizer = PML_HTMLizer()
+                hizer.parse_pml(pml)
+                return [title for level, (href, anchor, title) in hizer.toc]
+
+            self.assertEqual(titles('\\x\\U05E9\\U010Ca\\U011b\\x'), ['\u05e9\u010ca\u011b'])
+            self.assertEqual(titles('\\X1\\BCaf\\a233\\B \\a147a\\a148\\X1'), ['Caf\xe9 \u201ca\u201d'])
+            self.assertEqual(titles('\\xa\\a034b\\U0022c\\x'), ['a"b"c'])
+            self.assertEqual(titles('\\x\\q="#a"Say "hi"\\q now\\x'), ['Say "hi" now'])
+            self.assertEqual(pml_to_html('\\xSay "hi"\\x').partition('</span>')[2], 'Say "hi"</h1></p>')
+            for code in ('\\x{}\\x', '\\C0="{}"'):
+                self.assertEqual(titles(code.format('A & <B> &amp;lt;')), ['A & <B> &amp;lt;'])
+
+        def test_pml_toc_nesting(self) -> None:
+            def nesting(toc: TOC) -> list[tuple[str | None, list]]:
+                return [(item.text, nesting(item)) for item in toc]
+
+            hizer = PML_HTMLizer()
+            hizer.parse_pml('\\xOne\\x\n\\X1a\\X1\n\\X2b\\X2\n\\xTwo\\x\n\\X1c\\X1\n\\C1="d"text\n\\X0Three\\X0')
+            self.assertEqual(nesting(hizer.get_toc()), [('One', [('a', [('b', [])])]), ('Two', [('c', []), ('d', [])]), ('Three', [])])
+
+        def test_pmlz_toc_order(self) -> None:
+            buf = io.BytesIO()
+            with ZipFile(buf, 'w') as zf:
+                for name in 'abc':
+                    zf.writestr(f'{name}.pml', f'\\x{name}\\x')
+            # glob() returns files in arbitrary order
+            unsorted_glob = patch('glob.glob', lambda pattern: [pattern.replace('*', name) for name in 'bca'] if pattern.endswith('.pml') else [])
+            with TemporaryDirectory() as tdir, CurrentDir(tdir), unsorted_glob:
+                opf = PMLInput(None).convert(buf, Values(), 'pmlz', Log(level=Log.ERROR), {})
+                with open(opf, 'rb') as f:
+                    book = OPF(f, tdir)
+                assert book.toc is not None
+                self.assertEqual([item.text for item in book.toc], ['a', 'b', 'c'])
+
+        def test_pml_output_a_circumflex(self) -> None:
+            writer = PMLMLizer(Log())
+            writer.opts = Values({'remove_paragraph_spacing': False})
+            self.assertEqual(pml_to_html(writer.clean_text('\xc2ge\xa0d\u2019or')), '<p>\xc2ge d\u2019or</p>')
+            html = '<p>a</p><p>\xc2</p>'
+            self.assertEqual(writer.prepare_text(html), html)
+
+        def test_pml_output_quoted_titles(self) -> None:
+            title = curl_quotes('"Say" ("hi") 5" x')
+            self.assertEqual(title, '\u201cSay\u201d (\u201chi\u201d) 5\u201d x')
+            writer = PMLMLizer(Log())
+            writer.opts = Values({'remove_paragraph_spacing': False})
+            pml = writer.clean_text(f'\\C0="{title}"')
+            hizer = PML_HTMLizer()
+            hizer.parse_pml(pml)
+            self.assertEqual([t[1][2] for t in hizer.toc], [title])
+
+        def test_pml_output_text_after_comment(self) -> None:
+            from typing import cast
+
+            from lxml import etree
+
+            root = etree.fromstring('<p xmlns="http://www.w3.org/1999/xhtml">a<!-- c --> \\c b</p>')
+            writer = PMLMLizer(Log())
+            text = writer.dump_text(root[0], cast('Stylizer', None), cast('Manifest.Item', None))
+            self.assertEqual(text, [' \\\\c b'])
+            root = etree.fromstring('<pre xmlns="http://www.w3.org/1999/xhtml">a<!-- c -->\n\\c\nb</pre>')
+            text = writer.dump_text(root[0], cast('Stylizer', None), cast('Manifest.Item', None))
+            self.assertEqual(text, ['\n\\\\c\nb'])
+
+        def test_pml_output_text_after_hidden_element(self) -> None:
+            from typing import cast
+
+            from lxml import etree
+
+            class HiddenStylizer:
+                def style(self, elem: object) -> dict[str, str]:
+                    return {'display': 'none', 'visibility': 'visible'}
+
+            writer = PMLMLizer(Log())
+            for tag, expected in (('p', ' \\\\c b'), ('pre', '\n\\\\c\nb')):
+                with self.subTest(tag=tag):
+                    root = etree.fromstring(f'<{tag} xmlns="http://www.w3.org/1999/xhtml">a<span>h</span>\n\\c\nb</{tag}>')
+                    text = writer.dump_text(root[0], cast('Stylizer', HiddenStylizer()), cast('Manifest.Item', None))
+                    self.assertEqual(''.join(text), expected)
+
+        def test_pml_output_preformatted_line_breaks(self) -> None:
+            from collections import defaultdict
+            from typing import cast
+
+            from lxml import etree
+
+            class PlainStylizer:
+                def style(self, elem: object) -> dict[str, str]:
+                    return defaultdict(str)
+
+            root = etree.fromstring('<div xmlns="http://www.w3.org/1999/xhtml"><pre>a\n\\b<b>c\nd</b>\ne</pre>f\ng</div>')
+            writer = PMLMLizer(Log())
+            text = writer.dump_text(root, cast('Stylizer', PlainStylizer()), cast('Manifest.Item', None))
+            self.assertEqual(''.join(text), 'a\n\\\\b\\Bc\nd\\B\ne' + 'f g\n\n')
+
+        def test_pml_output_indented_preformatted_text(self) -> None:
+            from typing import cast
+
+            from lxml import etree
+
+            class IndentStyle(dict[str, str]):
+                marginLeft, height = 10, 100
+
+            class IndentStylizer:
+                def style(self, elem: object) -> IndentStyle:
+                    return IndentStyle({
+                        k: ''
+                        for k in (
+                            'display',
+                            'visibility',
+                            'page-break-before',
+                            'page-break-after',
+                            'font-weight',
+                            'font-style',
+                            'text-decoration',
+                            'text-align',
+                        )
+                    })
+
+            root = etree.fromstring('<pre xmlns="http://www.w3.org/1999/xhtml">\na\n\nb\n</pre>')
+            writer = PMLMLizer(Log())
+            text = writer.dump_text(root, cast('Stylizer', IndentStylizer()), cast('Manifest.Item', None))
+            self.assertIn('\\T="10%"\n\\T="10%"a\n\n\\T="10%"b\n', ''.join(text))
+
+    return unittest.defaultTestLoader.loadTestsFromTestCase(PMLInputTest)

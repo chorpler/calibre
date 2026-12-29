@@ -820,6 +820,13 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.test_build import find_tests
 
         a(find_tests(only_build=True))
+    if ok('misc'):
+        from calibre.test_changelog import find_tests
+
+        a(find_tests())
+        from calibre.test_security_updates import find_tests
+
+        a(find_tests())
     if ok('srv'):
         from calibre.srv.tests.main import find_tests
 
@@ -947,6 +954,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.conversion.plugins.fb2_input import find_tests
 
         a(find_tests())
+        from calibre.ebooks.conversion.plugins.lit_input import find_tests
+
+        a(find_tests())
         from calibre.ebooks.conversion.plugins.html_output import find_tests
 
         a(find_tests())
@@ -962,6 +972,15 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.fb2.fb2ml import find_tests
 
         a(find_tests())
+        from calibre.ebooks.rb.rbml import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.chm.metadata import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.lrf.lrfparser import find_tests
+
+        a(find_tests())
         from calibre.ebooks.oeb.transforms.structure import find_tests
 
         a(find_tests())
@@ -974,10 +993,19 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.ebooks.oeb.transforms.jacket import find_tests
 
         a(find_tests())
+        from calibre.ebooks.pdb.ereader.writer import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.pml.pmlconverter import find_tests
+
+        a(find_tests())
         from calibre.ebooks.rb.writer import find_tests
 
         a(find_tests())
         from calibre.ebooks.rtf.rtfml import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.snb.snbml import find_tests
 
         a(find_tests())
         from calibre.ebooks.conversion.plugins.rtf_input import find_tests
@@ -990,6 +1018,12 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
 
         a(find_tests())
         from calibre.ebooks.metadata.extz import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.metadata.pml import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.metadata.txt import find_tests
 
         a(find_tests())
         from calibre.ebooks.metadata.html import find_tests
@@ -1008,6 +1042,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
 
         a(find_tests())
         from calibre.ebooks.metadata.xmp import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.metadata.pdf import find_tests
 
         a(find_tests())
         from calibre.utils.localunzip import find_tests
@@ -1067,6 +1104,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.gui2.add import find_tests
 
         a(find_tests())
+        from calibre.gui2.save import find_tests
+
+        a(find_tests())
         from calibre.gui2.ui import find_tests
 
         a(find_tests())
@@ -1083,6 +1123,9 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
 
         a(find_tests())
         from calibre.ebooks.pdf.page_images_test import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.pdf.html_writer_test import find_tests
 
         a(find_tests())
         from calibre.ebooks.covers_test import find_tests
@@ -1145,7 +1188,16 @@ def find_tests(which_tests: Collection[str] | None = None, exclude_tests: Collec
         from calibre.utils.imghdr_test import find_tests
 
         a(find_tests())
+        from calibre.utils.fonts.sfnt.kern_test import find_tests
+
+        a(find_tests())
+        from calibre.utils.filenames_test import find_tests
+
+        a(find_tests())
         from calibre.ebooks.metadata.test_author_sort import find_tests
+
+        a(find_tests())
+        from calibre.ebooks.metadata.test_issn import find_tests
 
         a(find_tests())
         from calibre.ebooks.metadata.sources.cli_test import find_tests

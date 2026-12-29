@@ -2,13 +2,16 @@
 # License: GPLv3 Copyright: 2011, Kovid Goyal <kovid@kovidgoyal.net>
 
 from functools import partial
+from html import escape
 from typing import TYPE_CHECKING, Literal, cast
 
 from qt.core import (
     QAction,
     QEasingCurve,
+    QEvent,
     QFrame,
     QHBoxLayout,
+    QHelpEvent,
     QKeySequence,
     QMenu,
     QMenuBar,
@@ -17,10 +20,12 @@ from qt.core import (
     QPalette,
     QPropertyAnimation,
     QSize,
+    QSizePolicy,
     Qt,
     QTimer,
     QToolBar,
     QToolButton,
+    QToolTip,
     QWidget,
     pyqtProperty,
     pyqtSignal,
@@ -146,6 +151,33 @@ def wrap_all_button_texts(all_buttons: Sequence[QToolButton]) -> None:
         w.setText(wrap_button_text(text))
 
 
+def tooltip_with_name(name: str, tooltip: str) -> str:
+    name = name.replace('&&', '\0').replace('&', '').replace('\0', '&')
+    if not tooltip or tooltip == name:
+        return name
+    if tooltip.lstrip().startswith('<'):
+        return f'<p><b>{escape(name)}</b></p>{tooltip}'
+    return f'{name}\n{tooltip}'
+
+
+class ShowNameInToolTip(QObject):
+    # When a tool button is showing only its icon, include the name of its
+    # action in its tooltip. This is done when the tooltip is about to be shown
+    # as both the button style and the action can change at any time.
+
+    def eventFilter(self, a0: QObject | None, a1: QEvent | None) -> bool:
+        if (
+            isinstance(a0, QToolButton)
+            and isinstance(a1, QHelpEvent)
+            and a1.type() == QEvent.Type.ToolTip
+            and a0.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+            and (ac := a0.defaultAction()) is not None
+        ):
+            QToolTip.showText(a1.globalPos(), tooltip_with_name(ac.text(), a0.toolTip()), a0)
+            return True
+        return False
+
+
 def create_donate_button(action: QAction) -> ThrobbingButton:
     ans = ThrobbingButton()
     ans.setAutoRaise(True)
@@ -170,6 +202,7 @@ class ToolBar(QToolBar):  # {{{
         self.donate_action = donate_action
         self.donate_button: ThrobbingButton | None = None
         self.added_actions: list[QAction] = []
+        self.show_name_in_tooltip = ShowNameInToolTip(self)
         self.all_widgets: list[QToolButton] = []
 
         self.location_manager = location_manager
@@ -260,6 +293,7 @@ class ToolBar(QToolBar):  # {{{
         if hasattr(ch, 'setAutoRaise'):  # is a QToolButton or similar
             ch = cast('QToolButton', ch)
             ch.setAutoRaise(True)
+            ch.installEventFilter(self.show_name_in_tooltip)
             m = ac.menu()
             if m is not None:
                 if menu_mode is not None:
@@ -673,7 +707,9 @@ class SearchToolBar(QHBoxLayout):
         QHBoxLayout.__init__(self)
         self.search_tool_bar_widgets: list[QFrame | RightClickButton] = []
         self.gui = gui
+        self.show_name_in_tooltip = ShowNameInToolTip(self)
         self.has_sort_by_button = False
+        self.has_reverse_sort_button = False
         self.donate_button = None
 
     def init_bar(self, actions: Iterable[str | None]) -> None:
@@ -686,6 +722,7 @@ class SearchToolBar(QHBoxLayout):
         self.search_tool_bar_widgets = []
         self.search_tool_bar_actions: list[QAction | None] = []
         self.has_sort_by_button = False
+        self.has_reverse_sort_button = False
         for what in gprefs['action-layout-searchbar']:
             if what is None:
                 frame = QFrame()
@@ -699,14 +736,20 @@ class SearchToolBar(QHBoxLayout):
             elif what in self.gui.iactions:
                 if what == 'Sort By':
                     self.has_sort_by_button = True
+                elif what == 'Reverse Sort':
+                    self.has_reverse_sort_button = True
                 act = self.gui.iactions[what]
                 qact = act.qaction
                 tb = RightClickButton()
                 tb.menu = qact.menu
                 tb.setContentsMargins(0, 0, 0, 0)
                 tb.setDefaultAction(qact)
-                if not gprefs['search_tool_bar_shows_text']:
+                if not gprefs['search_tool_bar_shows_text'] or getattr(act, 'search_bar_icon_only', False):
                     tb.setText(None)
+                    tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+                    if getattr(act, 'search_bar_icon_only', False):
+                        tb.setMinimumWidth(28)
+                        tb.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Minimum)
                 else:
                     tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 self.addWidget(tb)
@@ -729,6 +772,7 @@ class SearchToolBar(QHBoxLayout):
         if hasattr(widget, 'setAutoRaise'):  # is a QToolButton or similar
             widget = cast('QToolButton', widget)
             widget.setAutoRaise(True)
+            widget.installEventFilter(self.show_name_in_tooltip)
             m = ac.menu()
             if m is not None:
                 if menu_mode is not None:

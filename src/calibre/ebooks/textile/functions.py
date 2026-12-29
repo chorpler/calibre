@@ -60,10 +60,14 @@ def getimagesize(url: str) -> str | None:
 
 
 class Textile:
-    hlgn = r'(?:\<(?!>)|(?<!<)\>|\<\>|\=|[()]+(?! ))'
+    # The HTML tags for the inline markers
+    span_tags = {'**': 'b', '*': 'strong', '??': 'cite', '-': 'del', '__': 'i', '_': 'em', '%': 'span', '+': 'ins', '~': 'sub', '^': 'sup'}
+    # A < that starts one of these tags is not an alignment
+    html_tags = '|'.join((*span_tags.values(), 'img', 'code', 'notextile'))
+    hlgn = rf'(?:\<(?!>|/?(?:{html_tags})[ >])|(?<!<)\>|\<\>|\=|[()]+(?! ))'
     vlgn = r'[\-^~]'
     clas = r'(?:\([^)]+\))'
-    lnge = r'(?:\[[^\]]+\])'
+    lnge = r'(?:\[[a-zA-Z][-\w]*\])'
     styl = r'(?:\{[^}]+\})'
     cspn = r'(?:\\\d+)'
     rspn = r'(?:\/\d+)'
@@ -402,6 +406,8 @@ class Textile:
         tatts = self.pba(match.group(1), 'table')
         rows = []
         for row in [x for x in match.group(2).split('\n') if x]:
+            # The cent macro contains a |, expand it so that it does not split the cell
+            row = re.sub(r'{(c\||\|c)}', '&#162;', row)
             rmtch = re.search(rf'^({self.a}{self.c}\. )(.*)', row.lstrip())
             if rmtch:
                 ratts = self.pba(rmtch.group(1), 'tr')
@@ -483,10 +489,11 @@ class Textile:
         return re.compile(r'<(p)([^>]*?)>(.*)(</\1>)', re.DOTALL).sub(self.doBr, in_)
 
     def doBr(self, match: re.Match[str]) -> str:
+        # Only ASCII white space, a line indented with other spaces is still a new line
         if self.html_type == 'html':
-            content = re.sub(r'(.+)(?:(?<!<br>)|(?<!<br />))\n(?![#*\s|])', '\\1<br>', match.group(3))
+            content = re.sub(r'(.+)(?:(?<!<br>)|(?<!<br />))\n(?![#* \t\n\r\f\v|])', '\\1<br>', match.group(3))
         else:
-            content = re.sub(r'(.+)(?:(?<!<br>)|(?<!<br />))\n(?![#*\s|])', '\\1<br />', match.group(3))
+            content = re.sub(r'(.+)(?:(?<!<br>)|(?<!<br />))\n(?![#* \t\n\r\f\v|])', '\\1<br />', match.group(3))
         return f'<{match.group(1)}{match.group(2)}>{content}{match.group(4)}'
 
     def block(self, text: str, head_offset: int = 0) -> str:
@@ -709,12 +716,17 @@ class Textile:
         """
         what is this for?
         """
-        pattern = re.compile(r'(?:(?<=^)|(?<=\s))\[(.+)\]((?:http(?:s?)://|/)\S+)(?=\s|$)', re.UNICODE)
+        # ignore links and markup in brackets, such as [*bold*]/text, but not
+        # aliases that merely start with a markup character, such as [_x]
+        pattern = re.compile(
+            r'(?:(?<=^)|(?<=\s))\[(?!"|(?P<mark>[*_+\-@%^~?])[^\[\]]*(?P=mark)\])(?P<flag>[^\[\]]+)\](?P<url>(?:http(?:s?)://|/)\S+)(?=\s|$)',
+            re.UNICODE,
+        )
         text = pattern.sub(self.refs, text)
         return text
 
     def refs(self, match: re.Match[str]) -> str:
-        flag, url = match.groups()
+        flag, url = match.group('flag', 'url')
         self.urlrefs[flag] = url
         return ''
 
@@ -746,7 +758,8 @@ class Textile:
         return url
 
     def shelve(self, text: str) -> str:
-        id = str(uuid.uuid4()) + 'c'
+        # No hyphens, as they would stop -deleted text- containing the id from matching
+        id = uuid.uuid4().hex + 'c'
         self.shelf[id] = text
         return id
 
@@ -800,6 +813,9 @@ class Textile:
         >>> t = Textile()
         >>> t.links('fooobar "Google":http://google.com/foobar/ and hello world "flickr":http://flickr.com/photos/jsamsa/ ') # doctest: +ELLIPSIS
         'fooobar ... and hello world ...'
+
+        >>> Textile().textile('["link":http://google.com]s')
+        '\\t<p><a href="http://google.com">link</a>s</p>'
         '''
 
         text = self.macros_only(text)
@@ -818,6 +834,19 @@ class Textile:
             (?=<|\s|$)
         '''
 
+        # links in brackets can be directly followed by other text
+        bracketed_pattern = rf'''
+            \["
+            (?P<atts>   {self.c}   )
+            (?P<text>   [^"]+?   )
+            \s?
+            (?:   \(([^)]+?)\)(?=")   )?     # $title
+            ":
+            (?P<url>    [^\s\[\]]+   )
+            \]
+        '''
+
+        text = re.compile(bracketed_pattern, re.VERBOSE).sub(self.fBracketedLink, text)
         text = re.compile(pattern, re.VERBOSE).sub(self.fLink, text)
 
         return text
@@ -834,11 +863,18 @@ class Textile:
             post = url[-1] + post
             url = url[:-1]
 
+        return pre + self.format_link(atts, text, title, url) + post
+
+    def fBracketedLink(self, match: re.Match[str]) -> str:
+        return self.format_link(*match.groups())
+
+    def format_link(self, atts: str, text: str, title: str | None, url: str) -> str:
         url = self.checkRefs(url)
 
         atts = self.pba(atts)
         if title:
-            atts = atts + f' title="{self.encode_html(title)}"'
+            # A " can only be in the title as an entity
+            atts = atts + ' title="{}"'.format(self.encode_html(title.replace('&quot;', '"')))
 
         if not self.noimage:
             text = self.image(text)
@@ -848,8 +884,7 @@ class Textile:
 
         url = self.relURL(url)
         out = f'<a href="{self.encode_html(url)}"{atts}{self.rel}>{text}</a>'
-        out = self.shelve(out)
-        return ''.join([pre, out, post])  # ruff: ignore[unnecessary-str-join]
+        return self.shelve(out)
 
     def span(self, text: str) -> str:
         '''
@@ -880,19 +915,7 @@ class Textile:
     def fSpan(self, match: re.Match[str]) -> str:
         _, tag, atts, cite, content, end, _ = match.groups()
 
-        qtags = {
-            '*': 'strong',
-            '**': 'b',
-            '??': 'cite',
-            '_': 'em',
-            '__': 'i',
-            '-': 'del',
-            '%': 'span',
-            '+': 'ins',
-            '~': 'sub',
-            '^': 'sup',
-        }
-        tag = qtags[tag]
+        tag = self.span_tags[tag]
         atts = self.pba(atts)
         if cite:
             atts = atts + f'cite="{cite}"'
@@ -931,6 +954,7 @@ class Textile:
         atts = self.pba(atts)
 
         if title:
+            title = title.replace('"', '&#34;')  # a " would end the attribute
             atts = atts + f' title="{title}" alt="{title}"'
         else:
             atts = atts + ' alt=""'

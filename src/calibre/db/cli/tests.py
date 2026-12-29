@@ -8,9 +8,11 @@ Test the CLI of the calibre database management tool
 import csv
 import json
 import os
+import re
 import shutil
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from functools import partial
 from io import StringIO
 from typing import TYPE_CHECKING
@@ -175,6 +177,24 @@ class ListCategoriesRatingTest(BaseTest):
 
 
 class ListTest(BaseTest):
+    def test_list_multiple_composite(self) -> None:
+        from calibre.db.cli.cmd_list import implementation, stringify
+
+        cache = self.init_cache()
+        cache.create_custom_column('grouped', 'Grouping', 'composite', True, display={'composite_template': '{tags}'})
+        cache.create_custom_column('unsorted', 'Unsorted', 'composite', True, display={'composite_template': 'Zulu,Alpha'})
+        cache.close()
+        cache = self.init_cache()
+        self.addCleanup(cache.close)
+        cache.set_field('tags', {1: ('Alpha', 'Beta')})
+        for machine in (False, True):
+            ans = implementation(cache, None, ['*grouped', '*unsorted', 'tags'], None, True, 'id:1', -1)
+            assert not isinstance(ans, str), ans
+            stringify(ans['data'], ans['metadata'], machine)
+            self.assertEqual(ans['data']['#grouped'][1], 'Alpha, Beta')
+            self.assertEqual(ans['data']['#unsorted'][1], 'Zulu,Alpha' if machine else 'Alpha, Zulu')
+            self.assertEqual(ans['data']['tags'][1], ('Alpha', 'Beta') if machine else 'Alpha, Beta')
+
     def test_list_title_sort(self) -> None:
         from calibre.db.cli.cmd_list import implementation
 
@@ -592,6 +612,135 @@ class RestoreDatabaseTest(BaseTest):
         self.assertEqual(self.restored_titles(), self.all_titles)
 
 
+class CatalogTest(BaseTest):
+    def test_catalog_custom_columns(self) -> None:
+        from calibre.db.cli.cmd_catalog import main, option_parser
+        from calibre.db.cli.main import get_parser
+        from calibre.utils.date import UNDEFINED_DATE, isoformat, utc_tz
+        from calibre.utils.xml_parse import safe_xml_fromstring
+
+        db = self.init_legacy()
+        cache = db.new_api
+        date = datetime(2011, 9, 1, 6, tzinfo=utc_tz)
+        for field, val in {'#authors': ('A One', 'B Two'), '#tags': ('x', 'y'), '#rating': 7, '#yesno': False, '#date': date}.items():
+            cache.set_field(field, {1: val, 2: None})
+        # An undefined date is the same as no date
+        cache.set_field('#date', {2: UNDEFINED_DATE})
+
+        class DBCtx(StubDBCtx):
+            @property
+            def db(self) -> LibraryDatabase:
+                return db
+
+        def catalog(fmt: str) -> bytes:
+            # Use a fresh directory for each export, even on case-insensitive filesystems.
+            dest = os.path.join(self.mkdtemp(), 'catalog.' + fmt)
+            opts, args = option_parser(get_parser, [dest]).parse_args([dest, '--ids', '1,2', '--fields', 'id,#authors,#tags,#rating,#yesno,#date'])
+            self.assertEqual(main(opts, args, DBCtx()), 0)
+            with open(dest, 'rb') as f:
+                return f.read()
+
+        xml = catalog('xml')
+        self.assertEqual(catalog('XmL'), xml)
+        root = safe_xml_fromstring(xml)
+        books = {rec.findtext('id'): {x.tag: x.text for x in rec if x.tag != 'id'} for rec in root}
+        self.assertEqual(
+            books,
+            {
+                '1': {'_authors': 'A One & B Two', '_tags': 'x, y', '_rating': '3.5', '_yesno': 'False', '_date': isoformat(date, as_utc=False)},
+                # Empty columns are left out
+                '2': {},
+            },
+        )
+        data = catalog('csv')
+        self.assertEqual(catalog('CSV'), data)
+        rows = list(csv.DictReader(StringIO(data.decode('utf-8-sig'))))
+        self.assertEqual(
+            rows,
+            [
+                {'id': '1', '#authors': 'A One & B Two', '#tags': 'x, y', '#rating': '3.5', '#yesno': 'False', '#date': isoformat(date, as_utc=False)},
+                {'id': '2', '#authors': '', '#tags': '', '#rating': '', '#yesno': '', '#date': ''},
+            ],
+        )
+
+    def test_bibtex_catalog(self) -> None:
+        from calibre.db.cli.cmd_catalog import main, option_parser
+        from calibre.db.cli.main import get_parser
+        from calibre.ebooks.metadata import fmt_sidx
+        from calibre.utils.date import UNDEFINED_DATE, isoformat, utc_tz
+
+        db = self.init_legacy()
+        cache = db.new_api
+        date = datetime(2011, 9, 15, 12, tzinfo=utc_tz)
+        for field, val in {
+            'tags': ('x', 'y'),
+            'series': 'S',
+            'series_index': 2.5,
+            'rating': 7,
+            'pubdate': date,
+            '#authors': ('A One', 'B Two'),
+            '#rating': 7,
+            '#yesno': False,
+            '#date': date,
+        }.items():
+            cache.set_field(field, {1: val})
+        for field in ('tags', 'series', 'rating', '#authors', '#rating', '#yesno', '#date'):
+            cache.set_field(field, {2: None})
+        cache.set_field('pubdate', {2: UNDEFINED_DATE})
+
+        class DBCtx(StubDBCtx):
+            @property
+            def db(self) -> LibraryDatabase:
+                return db
+
+        dest = os.path.join(self.mkdtemp(), 'catalog.bib')
+
+        def bibtex(*extra: str) -> str:
+            opts, args = option_parser(get_parser, [dest]).parse_args([dest, '--ids', '1,2', '--entry-type', 'misc', *extra])
+            self.assertEqual(main(opts, args, DBCtx()), 0)
+            with open(dest, encoding='utf-8') as f:
+                return f.read()
+
+        def catalog(*extra: str) -> list[list[str]]:
+            entries = bibtex(*extra).split('@misc{')[1:]
+            return [[line.strip(' ,}') for line in entry.strip().splitlines()] for entry in entries]
+
+        first, second = catalog('--fields', 'series_index,rating,pubdate,#authors,#rating,#yesno,#date', '--citation-template', '{tags}{series}{id}')
+        self.assertEqual(first[0], 'xS1')
+        for line in (
+            'volume = "2.5"',
+            'rating = "3.5"',
+            'year = "2011"',
+            'custom_authors = "A One \\& B Two"',
+            'custom_rating = "3.5"',
+            'custom_yesno = "False"',
+            f'custom_date = "{isoformat(date, as_utc=False)}"',
+        ):
+            self.assertIn(line, first)
+        # Empty fields are left out of both the citation and the entry
+        self.assertEqual(second, ['2'])
+        # A program prefix is literal text in BibTeX's simple citation templates.
+        first, second = catalog('--fields', 'title', '--citation-template', 'python:{tag}')
+        self.assertEqual((first[0], second[0]), ('python:x', '2'))
+        first, second = catalog('--fields', 'all')
+        self.assertIn('volume = "2.5"', first)
+        self.assertFalse([x for x in second if x.startswith(('volume', 'year', 'month', 'series', 'rating', 'tags'))])
+        first, second = catalog('--fields', 'title', '--citation-template', '{pubdate}')
+        self.assertEqual((first[0], second[0]), ('2011-09-15', '2'))
+        first, second = catalog('--fields', 'title', '--citation-template', '{series}-{tags}')
+        self.assertEqual((first[0], second[0]), ('S-x', '2'))
+        cache.set_field('sort', {1: 'Zed'})
+        first = catalog('--fields', 'title', '--citation-template', '{title_sort}')[0]
+        self.assertEqual(first[0], 'Zed')
+        # A book without a published date is not a valid @book entry
+        cache.set_field('publisher', {1: 'P', 2: 'P'})
+        for entry_type, expected in (('mixed', ['book', 'misc']), ('book', ['book'])):
+            text = bibtex('--fields', 'title', '--entry-type', entry_type)
+            self.assertEqual(re.findall(r'^@(book|misc)\{', text, re.MULTILINE), expected)
+        for sidx, expected in ((2.001, '2'), (2.999, '3'), (2.5, '2.5')):
+            self.assertEqual(fmt_sidx(sidx), expected)
+
+
 class BackupMetadataTest(BaseTest):
     def test_backup_metadata_failure_exit_status(self) -> None:
         from calibre.db.cli.cmd_backup_metadata import main, option_parser
@@ -687,6 +836,8 @@ class ItemsTest(BaseTest):
             (('remove', '#enum', 'One'), 'not supported'),
             (('remove', 'authors', 'Writer'), 'cannot be removed'),
             (('rename', 'publisher', 'Pub', ' '), 'must not be empty'),
+            (('rename', '#tags', 'A', ' , '), 'must not be empty'),
+            (('rename', 'authors', 'Writer', ' & '), 'must not be empty'),
             (('rename', 'publisher', 'Pub'), 'must specify a field'),
             (('rename', 'publisher', 'Pub', 'X', 'Y'), 'must specify a field'),
             (('remove', 'publisher'), 'must specify a field'),
@@ -1184,7 +1335,7 @@ class SavedSearchesTest(BaseTest):
         implementation(db, None, 'add', 'foo', tpl)
         self.assertEqual(db.books_in_virtual_library('VL'), {1, 2, 3})
 
-    def run_saved_searches(self, db: Cache, *args: str) -> str:
+    def run_saved_searches(self, db: Cache, *args: str, dbctx: StubDBCtx | None = None) -> str:
         from calibre.db.cli.cmd_saved_searches import implementation, main, option_parser
         from calibre.db.cli.main import get_parser
 
@@ -1194,7 +1345,7 @@ class SavedSearchesTest(BaseTest):
 
         opts, cmd_args = option_parser(get_parser, []).parse_args(list(args))
         with redirect_stdout(StringIO()) as out:
-            main(opts, cmd_args, DBCtx())
+            main(opts, cmd_args, dbctx or DBCtx())
         return out.getvalue()
 
     def test_saved_searches(self) -> None:
@@ -1218,6 +1369,53 @@ class SavedSearchesTest(BaseTest):
             with self.subTest(args=args), self.assertRaisesRegex(SystemExit, msg):
                 self.run_saved_searches(db, *args)
         self.assertIsNone(db.saved_search_lookup('one'))
+
+    def test_saved_searches_rename(self) -> None:
+        from calibre.db.cli.cmd_saved_searches import implementation
+
+        db = self.init_cache()
+        self.addCleanup(db.close)
+
+        def searches() -> dict[str, str]:
+            return dict(db._pref('saved_searches', {}))  # lookup() ignores case
+
+        initial = searches()
+        for name, expr in (('one', 'id:1'), ('One', 'id:2'), ('two', 'id:3')):
+            db.saved_search_add(name, expr)
+        # An exact match wins over names differing only in case
+        self.assertEqual(self.run_saved_searches(db, 'rename', 'One', ' three '), 'One renamed to three\n')
+        self.assertEqual(searches(), initial | {'one': 'id:1', 'three': 'id:2', 'two': 'id:3'})
+        # The stored name is reported when matching case-insensitively
+        self.assertEqual(self.run_saved_searches(db, 'rename', 'THREE', 'Three'), 'three renamed to Three\n')
+        self.assertEqual(self.run_saved_searches(db, 'rename', 'Three', 'Three'), '')
+        # Existing names with quotes can be fixed
+        db.saved_search_add('a"b', 'id:4')
+        self.run_saved_searches(db, 'rename', 'a"b', 'ab')
+        db.saved_search_add('TWO', 'id:5')
+        expected = initial | {'one': 'id:1', 'Three': 'id:2', 'two': 'id:3', 'ab': 'id:4', 'TWO': 'id:5'}
+        for args, msg in (
+            (('one',), 'must specify'),
+            (('one', 'x', 'y'), 'must specify'),
+            (('missing', 'x'), 'No saved search named'),
+            (('Two', 'x'), 'More than one saved search'),
+            (('one', 'THREE'), 'already exists'),
+            (('one', '  '), 'must not be empty'),
+            (('one', 'x"y'), 'cannot contain'),
+        ):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, msg):
+                self.run_saved_searches(db, 'rename', *args)
+        self.assertEqual(searches(), expected)
+        changes = []
+        implementation(db, changes.append, 'rename', 'one', 'four')
+        implementation(db, changes.append, 'rename', 'four', 'four')
+        self.assertEqual([(c.removed, c.added) for c in changes], [({'one'}, {'four'})])
+
+        class OldServerDBCtx(StubDBCtx):
+            def run(self, name: str, *args: object) -> object:
+                return None
+
+        with self.assertRaisesRegex(SystemExit, 'too old'):
+            self.run_saved_searches(db, 'rename', 'two', 'five', dbctx=OldServerDBCtx())
 
 
 class DataFilesTest(BaseTest):
@@ -1779,6 +1977,43 @@ class ExportTest(BaseTest):
         self.assertTrue(saved)
         self.assertFalse([f for f in saved if f.endswith('.jpg')])
 
+    def test_export_with_long_titles(self) -> None:
+        from io import BytesIO
+
+        from calibre.constants import islinux
+        from calibre.ebooks.metadata.book.base import Metadata
+        from calibre.library import save_to_disk
+
+        cache = self.init_cache()
+        self.addCleanup(cache.close)
+        for ch, count in (('a', 250), ('a', 251), ('ع', 300)):
+            root, opts, length = save_to_disk.sanitize_args(self.mkdtemp(), None)
+            opts.template = '{title}'
+            opts.asciiize = opts.update_metadata = False
+            opts.formats = None  # when the list of formats in the preferences is empty
+            # The titles differ only in the middle, which is removed if they are too long
+            titles = {book_id: ch * 125 + str(book_id) + ch * (count - 126) for book_id in (1, 2)}
+            cache.set_field('title', titles)
+            for book_id in titles:
+                save_to_disk.do_save_book_to_disk(cache, book_id, cache.get_metadata(book_id), {}, ('fmt1',), root, opts, length)
+            saved = {f[:-5] for f in os.listdir(root) if f.endswith('.fmt1')}
+            self.assertTrue(saved)
+            if islinux:
+                self.assertEqual(len(saved), 2)
+                # Names are only shortened if they do not fit
+                self.assertEqual(saved == set(titles.values()), count == 250)
+        if islinux:
+            # Book 3 has no cover, so no space is needed for one
+            opts.write_opf = False
+            opts.replace_whitespace = True
+            cache.add_format(3, 'MD', BytesIO(b'md'), run_hooks=False)
+            for opts.template in ('{title}', '{title} ({id})'):
+                save_to_disk.do_save_book_to_disk(cache, 3, Metadata('a' * 252), {}, ('md',), root, opts, length)
+            saved = [f for f in os.listdir(root) if f.endswith('.md')]
+            self.assertEqual(len(saved), 2)
+            self.assertIn('a' * 252 + '.md', saved)
+            self.assertTrue([f for f in saved if f.endswith('a_(3).md')])
+
     def test_export_warns_about_missing_formats(self) -> None:
         from calibre.db.cli.cmd_export import implementation, main, option_parser
         from calibre.db.cli.main import get_parser
@@ -1796,6 +2031,34 @@ class ExportTest(BaseTest):
                 self.assertEqual(main(opts, args, DBCtx()), 0)
             self.assertEqual('none of the requested formats' in err.getvalue(), warned)
 
+    def test_export_program_templates(self) -> None:
+        from calibre.db.cli.cmd_export import implementation, main, option_parser
+        from calibre.db.cli.main import get_parser
+
+        cache = self.init_cache()
+        self.addCleanup(cache.close)
+        cache.set_field('authors', {1: ('Ada',)})
+        cache.set_field('tags', {1: ('Spec',)})
+
+        class DBCtx(StubDBCtx):
+            def run(self, name: str, *args: object) -> object:
+                return implementation(cache, None, *args)  # ty: ignore[invalid-argument-type]
+
+        options = ['--formats', 'FMT1', '--dont-update-metadata', '--dont-write-opf', '--dont-save-cover', '--dont-save-extra-files']
+        cases = [
+            ("program: strlen('a//b')", '4'),
+            ("program: strlen('{author} {tag}')", '14'),
+            ('{author}//{tag}', os.path.join('Ada', 'Spec')),
+        ]
+        if os.environ.get('CALIBRE_ALLOW_PYTHON_TEMPLATES', '1') == '1':
+            cases.append(('python:\ndef evaluate(book, context):\n    return str(5 // 2)', '2'))
+        for template, name in cases:
+            with self.subTest(template=template):
+                dest = self.mkdtemp()
+                opts, args = option_parser(get_parser, []).parse_args([*options, '--to-dir', dest, '--template', template, '1'])
+                self.assertEqual(main(opts, args, DBCtx()), 0)
+                self.assertTrue(os.path.isfile(os.path.join(dest, name + '.fmt1')))
+
 
 def find_tests() -> unittest.TestSuite:
     loader = unittest.defaultTestLoader
@@ -1809,6 +2072,7 @@ def find_tests() -> unittest.TestSuite:
         loader.loadTestsFromTestCase(FTSSearchTest),
         loader.loadTestsFromTestCase(NotesTest),
         loader.loadTestsFromTestCase(RestoreDatabaseTest),
+        loader.loadTestsFromTestCase(CatalogTest),
         loader.loadTestsFromTestCase(BackupMetadataTest),
         loader.loadTestsFromTestCase(ItemsTest),
         loader.loadTestsFromTestCase(AnnotationsTest),

@@ -94,6 +94,15 @@ class FTSTest(BaseTest):
         self.ae(tokenize('a(b[{^c'), [t('a', 0, 1), t('b', 2, 3), t('c', 6, 7)])
         self.ae(tokenize('a😀smile'), [t('a', 0, 1), t('😀', 1, 5), t('smile', 5, 10)])
 
+        # Auxiliary functions get the same token positions without the text
+        from calibre_extensions.sqlite_extension import FTS5_TOKENIZE_AUX
+
+        for text in ('Some wörds. 😀 你叫什么名字 ภาษาไทย', '', ' .,'):
+            self.ae(
+                tokenize(text, flags=FTS5_TOKENIZE_AUX),
+                [t('', x['start'], x['end']) for x in tokenize(text) if not x['flags']],
+            )
+
         tt("你don't叫mess", '你', "don't", '叫', 'mess')
         tt("你don't叫mess", '你', "don't", '叫', 'mess', for_query=True)
         tt('你叫什么名字', '你', '叫', '什么', '名字')
@@ -145,6 +154,52 @@ class FTSTest(BaseTest):
         if apsw.sqlitelibversion() not in ('3.44.0', '3.44.1', '3.44.2'):
             # see https://www.sqlite.org/forum/forumpost/d16aeb397d
             self.ae(conn.search('叫'), [("你don't>叫<mess",)])
+
+    # }}}
+
+    def test_fts_snippets(self) -> None:  # {{{
+        import json
+
+        def s(text: str, query: str, snippet_size: int = 4, max_snippets: int = 3) -> list[str]:
+            conn = TestConn()
+            conn.insert_text(text)
+            ((ans, best),) = conn.execute(
+                f"SELECT calibre_snippets(fts_table, 0, '>', '<', '…', {snippet_size}, {max_snippets}),"
+                f" snippet(fts_table, 0, '>', '<', '…', {snippet_size}) FROM fts_table WHERE fts_table MATCH ?",
+                (unicode_normalize(query),),
+            )
+            ans = json.loads(ans)
+            # The first snippet is always the one snippet() returns
+            self.ae(ans[0], best)
+            return ans
+
+        filler = ' '.join(f'w{i}' for i in range(20))
+        text = f'alpha one two. {filler} beta alpha three four. {filler} alpha five six. {filler} last alpha'
+        # The other matches follow in the order they occur
+        self.ae(s(text, 'alpha'), ['>alpha< one two. w0…', '…beta >alpha< three four…', '…w19 >alpha< five six…'])
+        self.ae(s(text, 'alpha', max_snippets=1), ['>alpha< one two. w0…'])
+        # The snippet SQLite chooses comes first, even when it is not the first match
+        self.ae(s(f'alpha one. {filler} alpha beta gamma.', 'alpha beta'), ['…w19 >alpha< >beta< gamma.', '>alpha< one. w0 w1…'])
+        # Snippets do not overlap, and a match that is in an earlier snippet is not repeated
+        self.ae(s('alpha beta alpha beta alpha', 'alpha'), ['>alpha< beta >alpha< beta…', '…>alpha<'])
+        # A snippet at the end of the text has all its spare tokens before the match, even when the words are long
+        long_words = ' '.join(f'longer{i:02}word' for i in range(20))
+        self.ae(
+            s(f'alpha {long_words} alpha', 'alpha', snippet_size=6),
+            [
+                '>alpha< longer00word longer01word longer02word longer03word longer04word…',
+                '…longer15word longer16word longer17word longer18word longer19word >alpha<',
+            ],
+        )
+        # Many identical passages, and a phrase repeated in the query
+        self.ae(s(' '.join(['alpha'] * 50), 'alpha', snippet_size=1), ['>alpha<…', '…>alpha<…', '…>alpha<'])
+        self.ae(s(text, 'alpha OR alpha OR alpha'), s(text, 'alpha'))
+        # Characters that must be escaped in JSON survive
+        self.ae(s('"quoted" \\ back\tslash\nnew alpha', 'alpha', snippet_size=8), ['"quoted" \\ back\tslash\nnew >alpha<'])
+        # Snippets are cut at the same word boundaries as the index uses
+        self.ae(s('Ünïcode wörds 😀 alpha 你叫什么名字 alpha end', 'alpha', snippet_size=3), ['…😀 >alpha< 你…', '…名字 >alpha< end'])
+        # The same passage is not returned twice, only the last match, at the end of the text, gives a different one
+        self.ae(s('你叫什么名字' * 10, '名字', snippet_size=3), ['…什么>名字<你…', '…叫什么>名字<'])
 
     # }}}
 

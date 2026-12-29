@@ -20,12 +20,12 @@ from calibre.constants import __appname__
 from calibre.db import FTSQueryError
 from calibre.db.view import sanitize_sort_field_name
 from calibre.ebooks.metadata import authors_to_string, fmt_sidx, rating_to_stars
-from calibre.library.comments import comments_to_html
+from calibre.library.comments import comments_to_html, remove_scripts
 from calibre.srv.errors import HTTPBadRequest, HTTPInternalServerError, HTTPNotFound, HTTPPreconditionRequired, HTTPUnprocessableEntity
 from calibre.srv.fts import book_ids_from_user_restriction
 from calibre.srv.http_request import parse_uri
 from calibre.srv.routes import endpoint
-from calibre.srv.utils import MultiDict, Offsets, get_library_data, header_as_str, http_date
+from calibre.srv.utils import MultiDict, Offsets, get_library_data, header_as_str, http_date, parse_q_value
 from calibre.utils.config import prefs
 from calibre.utils.date import as_utc, is_date_undefined, timestampfromdt
 from calibre.utils.icu import sort_key
@@ -70,24 +70,16 @@ def accepts_opds2(rd: RequestData) -> bool:
             media_type = media_type.lower()
             if media_type not in qualities:
                 continue
-            q = 1.0
-            for param in params:
-                name, _sep, val = param.partition('=')
-                if name.strip().lower() == 'q':
-                    try:
-                        q = float(val)
-                    except ValueError:
-                        q = 0.0
-                    if not 0 <= q <= 1:  # also rejects nan
-                        q = 0.0
-                    break
-            qualities[media_type] = max(qualities[media_type], q)
+            qualities[media_type] = max(qualities[media_type], parse_q_value(params))
     return qualities[OPDS2_MIME] > qualities['application/atom+xml']
 
 
 def atom(ctx: Context, rd: RequestData, endpoint: RouteFunction, output: bytes | str | etree.Element | dict[str, object]) -> bytes:
     # The same URLs serve both OPDS 1 and OPDS 2.0 feeds, depending on the Accept header
     rd.outheaders.set('Vary', 'Accept', replace_all=True)
+    # Feeds contain HTML from book metadata, do not allow browsers to run
+    # scripts from it
+    rd.outheaders.set('Content-Security-Policy', 'sandbox', replace_all=True)
     rd.outheaders.set('Calibre-Instance-Id', force_unicode(prefs['installation_uuid'], 'utf-8'), replace_all=True)
     if isinstance(output, dict):
         rd.outheaders.set('Content-Type', OPDS2_MIME, replace_all=True)
@@ -324,11 +316,11 @@ def acquisition_extra(mi: Metadata, request_context: RequestContext) -> list[str
                     )
                 )
             elif datatype == 'comments' or (fm['datatype'] == 'composite' and fm['display'].get('contains_html', False)):
-                extra.append(f'{xml(cast("str", name))}: {comments_to_html(str(val))}<br />')
+                extra.append(f'{xml(cast("str", name))}: {remove_scripts(comments_to_html(str(val)))}<br />')
             else:
                 extra.append(f'{xml(cast("str", name))}: {xml(str(val))}<br />')
     if mi.comments:
-        comments = comments_to_html(mi.comments)
+        comments = remove_scripts(comments_to_html(mi.comments))
         extra.append(comments)
     return extra
 

@@ -3,6 +3,7 @@
 
 import glob
 import os
+import shutil
 from contextlib import suppress
 from datetime import timedelta
 from io import BytesIO
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from apsw import Cursor
 
     from calibre.db.cache import Cache
+    from calibre.ebooks.metadata.book.base import Metadata
 
 
 def import_test(replacement_data: bytes, replacement_fmt: str | None = None) -> Callable[[str, str], str]:
@@ -524,6 +526,176 @@ class AddRemoveTest(BaseTest):
 
     # }}}
 
+    def test_templates_in_book_files_are_not_evaluated(self) -> None:  # {{{
+        "Test that composite column templates from book files are never evaluated"
+        import json
+        from unittest.mock import patch
+        from xml.sax.saxutils import quoteattr
+
+        from calibre.ebooks.metadata.meta import get_metadata
+        from calibre.ebooks.metadata.opf2 import OPF
+        from calibre.ebooks.metadata.xmp import metadata_from_xmp_packet, metadata_to_xmp_packet
+        from calibre.utils.formatter import TemplateFormatter
+
+        definition = {'datatype': 'composite', 'name': 'n', 'label': 'x', 'is_multiple': None, 'display': {'composite_template': 'program: "ran"'}}
+
+        def opf(version: str, column: dict[str, object]) -> bytes:
+            if version == '2.0':
+                meta = f'<meta name="calibre:user_metadata:#x" content={quoteattr(json.dumps(column))}/>'
+            else:
+                meta = f'<meta property="calibre:user_metadata">{json.dumps({"#x": column}).replace("<", "&lt;")}</meta>'
+            return f'''<package xmlns="http://www.idpf.org/2007/opf" version="{version}" unique-identifier="id" prefix="calibre: https://calibre-ebook.com">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">x</dc:identifier><dc:title>T</dc:title>{meta}</metadata>
+<manifest/><spine/></package>'''.encode()
+
+        cache = self.init_cache()
+        evaluate = TemplateFormatter.evaluate
+        evaluated = []
+
+        def record(self: TemplateFormatter, template: str, *args: object, **kwargs: object) -> str:
+            evaluated.append(template)
+            return evaluate(self, template, *args, **kwargs)
+
+        with patch.object(TemplateFormatter, 'evaluate', record):
+            # A value of null is the same as no value
+            for version, column in (('2.0', definition), ('3.0', definition), ('2.0', definition | {'#value#': None})):
+                mi = get_metadata(BytesIO(opf(version, column)), 'opf')
+                self.assertIn('#x', mi.custom_field_keys(), version)
+                cache.add_books([(mi, {})])
+            source = get_metadata(BytesIO(opf('2.0', definition | {'#value#': 'stored'})), 'opf')
+            self.assertEqual(source.get('#x'), 'stored')
+            source.set_user_metadata('#x', definition | {'is_multiple': {}, '#value#': ''})
+            mi = metadata_from_xmp_packet(metadata_to_xmp_packet(source))
+            self.assertIn('#x', mi.custom_field_keys())
+            cache.add_books([(mi, {})])
+            # Clearing null values must not cause the file's template to run
+            target = OPF(BytesIO(opf('2.0', definition | {'#value#': 'stored'})), populate_spine=False)
+            empty = get_metadata(BytesIO(opf('2.0', definition | {'#value#': ''})), 'opf')
+            target.smart_update(empty, apply_null=True)
+        self.assertNotIn('program: "ran"', evaluated)
+
+        # Nor from the metadata.calibre of a device
+        from calibre.ebooks.metadata.book.base import Metadata
+        from calibre.ebooks.metadata.book.json_codec import JsonCodec
+
+        column = definition | {'#value#': None}
+        books: list[Metadata] = []
+        with patch.object(TemplateFormatter, 'evaluate', record):
+            raw = json.dumps([{'lpath': 'x.epub', 'title': 'T', 'user_metadata': {'#x': column, '#y': column | {'#value#': 'stored'}}}])
+            JsonCodec().decode_from_file(BytesIO(raw.encode()), books, lambda prefix, lpath: Metadata('T'), '')
+            JsonCodec().encode_booklist_metadata(books)
+        self.assertEqual((books[0].get('#x'), books[0].get('#y')), ('', 'stored'))
+        self.assertNotIn('program: "ran"', evaluated)
+
+        # Nor by overwriting the values or internals of the book object, the
+        # other keys the wireless device driver uses are still loaded
+        book = {'lpath': 'x.epub', 'user_metadata': {'#x': column}, '_is_read_': True}
+        overrides = ({'#x': None}, {'_data': {'user_metadata': {'#x': column}}}, {'__dict__': {'_data': {'user_metadata': {'#x': column}}}})
+        with patch.object(TemplateFormatter, 'evaluate', record):
+            for override in overrides:
+                books.clear()
+                raw = json.dumps([book | override])
+                JsonCodec().decode_from_file(BytesIO(raw.encode()), books, lambda prefix, lpath: Metadata('T'), '')
+                JsonCodec().encode_booklist_metadata(books)
+                self.assertEqual((books[0].get('#x'), books[0].get('_is_read_')), ('', True), override)
+        self.assertNotIn('program: "ran"', evaluated)
+
+    # }}}
+
+    def test_clients_cannot_write_outside_data(self) -> None:  # {{{
+        "Test that content server clients cannot put files such as metadata.opf in book folders, for restore to use"
+        from calibre.db.cli.cmd_add_format import implementation as add_format
+        from calibre.db.restore import Restore
+        from calibre.ebooks.metadata.book.base import Metadata
+
+        cache = self.init_cache(self.cloned_library)
+        bookdir = os.path.dirname(cache.format_abspath(1, 'FMT1'))
+
+        def add(relpath: str, notify: object = lambda *a: None) -> bool:
+            return add_format(cache, notify, 1, ('x', b'data'), '.EXTRA_DATA_FILE:' + relpath, True)
+
+        for relpath in ('metadata.opf', 'x (9)/metadata.opf', 'data/../metadata.opf', 'data\\..\\metadata.opf', 'data', 'data/', '/data/x'):
+            with self.assertRaises(ValueError, msg=relpath):
+                add(relpath)
+        self.assertTrue(add('data/sub/notes: a.txt'))
+
+        # Restore does not look for books among the data files of a book that has no metadata.opf
+        cache.dump_metadata()
+        # The folder name matches the id, so only skipping data/ prevents the restore
+        os.mkdir(os.path.join(bookdir, 'data', 'x (1)'))
+        os.replace(os.path.join(bookdir, 'metadata.opf'), os.path.join(bookdir, 'data', 'x (1)', 'metadata.opf'))
+        # An author can be called data, even if the library folder is named like a book folder
+        data_book = cache.create_book_entry(Metadata('t', ['data']))
+        cache.dump_metadata()
+        library_path = cache.backend.library_path
+        cache.close()
+        # Restore creates a temporary library next to this one, so do not nest
+        # it any deeper, to stay within the path length limit on Windows
+        renamed = library_path + ' (2)'
+        shutil.move(library_path, renamed)
+        restorer = Restore(renamed)
+        restorer.start()
+        restorer.join(60)
+        self.assertFalse(restorer.is_alive())
+        self.assertIsNone(restorer.tb, restorer.tb)
+        restored = self.init_cache(renamed).all_book_ids()
+        self.assertNotIn(1, restored)
+        self.assertIn(data_book, restored)
+
+    # }}}
+
+    def test_add_actions(self) -> None:  # {{{
+        "Test that content server clients cannot call arbitrary functions with the add command"
+        from calibre.db.cli.cmd_add import implementation as add
+
+        cache = self.init_cache()
+        for action in ('prints', 'do_adding', 'implementation', '__builtins__'):
+            with self.assertRaises(KeyError, msg=action):
+                add(cache, lambda *a: None, action)
+
+    # }}}
+
+    def test_records_from_clients(self) -> None:  # {{{
+        "Test that only the values of custom columns are taken from records sent by clients"
+        from calibre.ebooks.metadata.book.serialize import metadata_from_client
+
+        fm = self.init_cache().field_metadata
+        template = {'composite_template': 'program: strcat("x")', 'number_format': '{0:>50}'}
+
+        def column(datatype: str, value: object) -> dict[str, object]:
+            return {'datatype': datatype, 'name': 'n', 'is_multiple': {}, 'display': template, '#value#': value}
+
+        mi = metadata_from_client(
+            {'title': 'T', 'user_metadata': {'#float': column('float', 1.5), '#new': column('composite', None), '#enum': column('int', 1)}}, fm
+        )
+        self.assertEqual(list(mi.custom_field_keys()), ['#float'])
+        self.assertEqual(mi.get('#float'), 1.5)
+        self.assertEqual(mi.get_user_metadata('#float', False)['display'], fm['#float']['display'])
+        with self.assertRaises(TypeError):
+            metadata_from_client('not a record', fm)
+
+    # }}}
+
+    def test_set_metadata_field_names(self) -> None:  # {{{
+        "Test that content server clients can set only real fields, not arbitrary attributes of the metadata object"
+        from calibre.db.cli.cmd_set_metadata import implementation as set_metadata
+
+        cache = self.init_cache()
+        title = cache.field_for('title', 1)
+        for name in ('_data', '__class__', '__dict__', 'formatter', 'template_cache', 'cover_data', 'user_metadata', '_data_index', 1):
+            with self.assertRaises(ValueError, msg=repr(name)):
+                set_metadata(cache, lambda *a: None, 'fields', 1, [('title', 'changed'), (name, {})])
+        self.assertEqual(cache.field_for('title', 1), title)
+        set_metadata(cache, lambda *a: None, 'fields', 1, [('title', 'changed'), ('title_sort', 'sorted'), ('#tags', ['a']), ('series_index', 3.0)])
+        self.assertEqual(cache.field_for('title', 1), 'changed')
+        self.assertEqual(cache.field_for('sort', 1), 'sorted')
+        self.assertEqual(cache.field_for('#tags', 1), ('a',))
+        set_metadata(cache, lambda *a: None, 'fields', 1, [('isbn', '123'), ('language', 'fra')])
+        self.assertEqual(cache.field_for('identifiers', 1)['isbn'], '123')
+        self.assertEqual(cache.field_for('languages', 1), ('fra',))
+
+    # }}}
+
     def test_untrusted_paths(self) -> None:  # {{{
         "Test that paths from books, clients and metadata.db cannot escape the library"
         from calibre.db.cli.cmd_set_metadata import implementation as set_metadata
@@ -559,7 +731,24 @@ class AddRemoveTest(BaseTest):
         self.assertIsNone(cache.cover(book_id))
 
         # A cover path sent by a content server client must not be read
-        set_metadata(cache, lambda *a: None, 'opf', book_id, metadata_from_dict({'title': 'T', 'authors': ['A'], 'cover': secret}))
+        set_metadata(cache, lambda *a: None, 'opf', book_id, {'title': 'T', 'authors': ['A'], 'cover': secret})
+        self.assertIsNone(cache.cover(book_id))
+
+        # Nor can it be smuggled in by replacing the internals of the record
+        internals = {'title': 'T', 'authors': ['A'], 'languages': [], 'identifiers': {}, 'user_metadata': {}, 'cover': secret, 'cover_data': (None, None)}
+        record = {
+            'title': 'T',
+            'authors': ['A'],
+            '_data': internals,
+            '__class__': 'x',
+            'formatter': 'x',
+            'user_metadata': {'cover': {'datatype': 'text', 'is_multiple': {}, '#value#': secret}},
+        }
+        mi = metadata_from_dict(record)
+        self.assertIsNone(mi.cover)
+        self.assertNotIsInstance(mi.formatter, str)
+        self.assertEqual(list(mi.custom_field_keys()), [])
+        set_metadata(cache, lambda *a: None, 'opf', book_id, record)
         self.assertIsNone(cache.cover(book_id))
 
         # Paths in metadata.db must not escape the library
@@ -998,6 +1187,65 @@ class AddRemoveTest(BaseTest):
 
     # }}}
 
+    def test_automerge_annotations(self) -> None:
+        from calibre.db.copy_to_library import copy_one_book
+        from calibre.utils.date import EPOCH
+
+        src = self.init_cache()
+        dest = self.init_cache(self.cloned_library)
+        # Two matching records, both of which receive the incoming formats.
+        other = copy_one_book(1, src, dest)['new_book_id']
+        assert other is not None
+
+        def a(age: int, **kw: object) -> tuple[dict[str, object], float]:
+            kw['timestamp'] = (EPOCH + timedelta(seconds=age)).isoformat()
+            return kw, float(age)
+
+        older = a(1, type='highlight', uuid='h1', notes='Old')
+        newer = a(2, type='highlight', uuid='h1', notes='New')
+        kept = a(1, type='bookmark', title='Destination')
+        added = a(2, type='bookmark', title='Source')
+        removed = a(3, type='highlight', uuid='h2', removed=True)
+        dest.set_annotations_for_book(1, 'FMT1', [newer, kept, a(1, type='highlight', uuid='h2')])
+        src.set_annotations_for_book(1, 'FMT2', [added], user_type='web', user='Sam')
+        dest.set_annotations_for_book(1, 'FMT2', [kept], user_type='web', user='Jo')
+
+        latest = a(4, type='highlight', uuid='h1', notes='Latest')
+        for action, incoming, expected in (('ignore', older, newer), ('overwrite', latest, latest)):
+            src.set_annotations_for_book(1, 'FMT1', [incoming, added, removed])
+            result = copy_one_book(1, src, dest, duplicate_action='add_formats_to_existing', automerge_action=action)
+            self.assertIsNone(result['new_book_id'])
+            self.assertEqual(result['action'], 'automerge')
+            self.assertCountEqual(dest.annotations_map_for_book(1, 'FMT1')['highlight'], [expected[0], removed[0]])
+            self.assertCountEqual(dest.annotations_map_for_book(1, 'FMT1')['bookmark'], [kept[0], added[0]])
+            self.assertEqual(dest.annotations_map_for_book(1, 'FMT2', 'web', 'Jo'), {'bookmark': [kept[0]]})
+            for book_id in (1, other):
+                self.assertEqual(dest.annotations_map_for_book(book_id, 'FMT2', 'web', 'Sam'), {'bookmark': [added[0]]})
+                self.assertFalse(dest.annotations_map_for_book(book_id, 'FMT2'))
+            self.assertCountEqual(dest.all_annotations_for_book(other), src.all_annotations_for_book(1))
+
+        # Annotations only follow a format into books that end up with the incoming file.
+        src.set_annotations_for_book(1, 'FMT1', [added])
+        for action, merged in (('ignore', False), ('overwrite', True)):
+            dest.add_format(1, 'FMT1', BytesIO(b'another edition'), run_hooks=False)
+            dest.set_annotations_for_book(1, 'FMT1', [kept])
+            dest.set_annotations_for_book(other, 'FMT1', [])
+            dest.remove_formats({1: ('FMT2',)})
+            dest.set_annotations_for_book(1, 'FMT2', [], user_type='web', user='Sam')
+            copy_one_book(1, src, dest, duplicate_action='add_formats_to_existing', automerge_action=action)
+            self.assertCountEqual(dest.annotations_map_for_book(1, 'FMT1')['bookmark'], [kept[0], added[0]] if merged else [kept[0]])
+            self.assertEqual(dest.annotations_map_for_book(other, 'FMT1'), {'bookmark': [added[0]]})
+            self.assertEqual(dest.annotations_map_for_book(1, 'FMT2', 'web', 'Sam'), {'bookmark': [added[0]]})
+
+        # With a conflicting format, "new record" should only copy annotations into the new record.
+        before = dest.all_annotations_for_book(1)
+        src.set_annotations_for_book(1, 'FMT1', [a(4, type='bookmark', title='Separate copy')])
+        result = copy_one_book(1, src, dest, duplicate_action='add_formats_to_existing', automerge_action='new record')
+        new_id = result['new_book_id']
+        assert new_id is not None
+        self.assertCountEqual(dest.all_annotations_for_book(new_id), src.all_annotations_for_book(1))
+        self.assertCountEqual(dest.all_annotations_for_book(1), before)
+
     def test_copy_to_library_without_formats(self) -> None:  # {{{
         from calibre.db.copy_to_library import copy_one_book
 
@@ -1006,6 +1254,7 @@ class AddRemoveTest(BaseTest):
         src_db = self.init_cache()
         src_db.remove_formats({1: src_db.formats(1)})
         self.assertFalse(src_db.formats(1))
+        src_db.set_annotations_for_book(1, 'FMT1', [({'type': 'bookmark', 'title': 'Saved', 'timestamp': '1970-01-01T00:00:00Z'}, 0)])
         data = b'extra data without an ebook format'
         src_db.add_extra_files(1, {'data/notes.txt': BytesIO(data)})
 
@@ -1017,6 +1266,7 @@ class AddRemoveTest(BaseTest):
                 self.assertEqual(rdata['action'], 'automerge')
                 self.assertIsNone(rdata['new_book_id'])
                 self.assertEqual(dest_db.all_book_ids(), book_ids)
+                self.assertFalse(dest_db.all_annotations_for_book(1))  # no format was moved
                 extra_files = {ef.relpath: ef.file_path for ef in dest_db.list_extra_files(1)}
                 self.assertEqual(set(extra_files), {'data/notes.txt'})
                 with open(extra_files['data/notes.txt'], 'rb') as f:

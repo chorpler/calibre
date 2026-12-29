@@ -160,22 +160,33 @@ def read_merge(parent: _Element, dest: CellStyle, XPath: XPathFunc, get: AttrGet
 
 def read_band_size(parent: _Element, dest: TableStyle, XPath: XPathFunc, get: AttrGetter) -> None:
     for x in ('Col', 'Row'):
-        ans = 1
+        ans: int | Inherit = inherit
         for y in XPath(f'./w:tblStyle{x}BandSize')(parent):
             try:
-                ans = int(get(y, 'w:val', ''))
+                val = int(get(y, 'w:val', ''))
             except TypeError, ValueError:
                 continue
+            if val > 0:  # the band size is used as a divisor
+                ans = val
         setattr(dest, f'{x.lower()}_band_size', ans)
 
 
+# The bits of the hexadecimal w:val attribute of w:tblLook, newer documents use
+# a separate attribute for each of them instead of, or as well as, w:val
+table_look_flags = {'firstRow': 0x0020, 'lastRow': 0x0040, 'firstColumn': 0x0080, 'lastColumn': 0x0100, 'noHBand': 0x0200, 'noVBand': 0x0400}
+
+
 def read_look(parent: _Element, dest: TableStyle, XPath: XPathFunc, get: AttrGetter) -> None:
-    ans = 0
+    ans: int | Inherit = inherit
     for x in XPath('./w:tblLook')(parent):
         try:
             ans = int(get(x, 'w:val', ''), 16)
         except ValueError, TypeError:
-            continue
+            ans = 0
+        for name, bit in table_look_flags.items():
+            val = get(x, f'w:{name}')
+            if val is not None:
+                ans = ans | bit if val in {'on', '1', 'true'} else ans & ~bit
     dest.look = ans
 
 
@@ -475,6 +486,11 @@ class TableStyle(Style):
         return self._css
 
 
+def is_blank(p: HtmlElement) -> bool:
+    # Runs without any text leave behind empty spans
+    return not ''.join(p.itertext()).strip() and all(x.tag == 'span' for x in p.iterdescendants())
+
+
 class Table:
     def __init__(self, namespace: DOCXNamespace, tbl: _Element, styles: Styles, para_map: dict[_Element, Table], is_sub_table: bool = False) -> None:
         self.namespace = namespace
@@ -484,6 +500,10 @@ class Table:
 
         # Read Table Style
         style: _TableStyles = {'table': TableStyle(self.namespace)}
+        # Defaults for values that are specified neither by the table style nor
+        # by the tblPr element, which some programs do not create at all
+        style['table'].col_band_size = style['table'].row_band_size = 1
+        style['table'].look = 0
         for tblPr in self.namespace.XPath('./w:tblPr')(tbl):
             for ts in self.namespace.XPath('./w:tblStyle[@w:val]')(tblPr):
                 style_id = self.namespace.get(ts, 'w:val')
@@ -514,24 +534,23 @@ class Table:
 
         self.style_map = {}
         self.paragraphs = []
-        self.cell_map = []
 
         rows = self.namespace.XPath('./w:tr')(tbl)
         for r, tr in enumerate(rows):
             overrides = self.get_overrides(r, None, len(rows), None)
             self.resolve_row_style(tr, overrides)
             cells = self.namespace.XPath('./w:tc')(tr)
-            self.cell_map.append([])
             for c, tc in enumerate(cells):
                 overrides = self.get_overrides(r, c, len(rows), len(cells))
                 self.resolve_cell_style(tc, overrides, r, c, len(rows), len(cells))
-                self.cell_map[-1].append(tc)
                 for p in self.namespace.XPath('./w:p')(tc):
                     para_map[p] = self
                     self.paragraphs.append(p)
                     self.resolve_para_style(p, overrides)
 
-        self.handle_merged_cells()
+        self.leading_columns: dict[_Element, int] = {}
+        self.merged_into: dict[_Element, _Element] = {}
+        self.handle_merged_cells(rows)
         self.sub_tables = {x: Table(namespace, x, styles, para_map, is_sub_table=True) for x in self.namespace.XPath('./w:tr/w:tc/w:tbl')(tbl)}
 
     @property
@@ -677,62 +696,70 @@ class Table:
                             cur.update(ops)
         self.style_map[p] = text_styles
 
-    def handle_merged_cells(self) -> None:
-        if not self.cell_map:
-            return
-        # Handle vMerge
-        max_col_num = max(len(r) for r in self.cell_map)
-        for c in range(max_col_num):
-            cells = [row[c] if c < len(row) else None for row in self.cell_map]
-            runs = [[]]
+    def handle_merged_cells(self, rows: Iterable[_Element]) -> None:
+        # A vertical merge can continue only across the same grid columns in
+        # consecutive rows. A cell's position among its siblings is not its column.
+        previous: dict[tuple[int, int], _Element] = {}
+        # The grid bounds the number of columns a row can skip. Some documents
+        # have no grid, fall back to the maximum number of columns in Word.
+        grid_size = len(self.namespace.XPath('./w:tblGrid/w:gridCol')(self.tbl)) or 63
+        for row in rows:
+            # Resolve legacy horizontal merges first, so each remaining cell
+            # has a single width, just as if it had used gridSpan.
+            start: _Element | None = None
+            cells = self.namespace.XPath('./w:tc')(row)
             for cell in cells:
-                try:
-                    s = self.style_map[cell]
-                except KeyError:  # cell is None
-                    s = CellStyle(self.namespace)
-                if s.vMerge == 'restart':
-                    runs.append([cell])
-                elif s.vMerge == 'continue':
-                    runs[-1].append(cell)
-                else:
-                    runs.append([])
-            for run in runs:
-                if len(run) > 1:
-                    self.style_map[run[0]].row_span = len(run)
-                    for tc in run[1:]:
-                        assert tc is not None
-                        parent = tc.getparent()
-                        assert parent is not None
-                        parent.remove(tc)
-
-        # Handle hMerge
-        for cells in self.cell_map:
-            runs = [[]]
-            for cell in cells:
-                try:
-                    s = self.style_map[cell]
-                except KeyError:  # cell is None
-                    s = CellStyle(self.namespace)
+                s = self.style_map[cell]
                 if s.col_span is not inherit:
-                    runs.append([])
-                    continue
-                if s.hMerge == 'restart':
-                    runs.append([cell])
-                elif s.hMerge == 'continue':
-                    runs[-1].append(cell)
+                    start = None
+                elif s.hMerge == 'restart':
+                    start = cell
+                elif s.hMerge == 'continue' and start is not None:
+                    anchor = self.style_map[start]
+                    anchor.col_span = anchor.col_span + 1 if isinstance(anchor.col_span, int) else 2
+                    self.merged_into[cell] = start
                 else:
-                    runs.append([])
+                    start = None
 
-            for run in runs:
-                if len(run) > 1:
-                    self.style_map[run[0]].col_span = len(run)
-                    for tc in run[1:]:
-                        tc.getparent().remove(tc)
+            column = 0
+            for before in self.namespace.XPath('./w:trPr/w:gridBefore')(row):
+                try:
+                    skipped = int(self.namespace.get(before, 'w:val', '0'))
+                except TypeError, ValueError:
+                    continue
+                if 0 < skipped <= grid_size:
+                    self.leading_columns[row] = column = skipped
+            current: dict[tuple[int, int], _Element] = {}
+            for cell in cells:
+                if cell in self.merged_into:
+                    continue
+                s = self.style_map[cell]
+                width = max(s.col_span, 1) if isinstance(s.col_span, int) else 1
+                key = column, width
+                column += width
+                if s.vMerge == 'restart':
+                    current[key] = cell
+                elif s.vMerge == 'continue' and key not in previous:
+                    # As in Word, a continuation with nothing to continue starts a merge
+                    current[key] = cell
+                elif s.vMerge == 'continue':
+                    start = current[key] = previous[key]
+                    anchor = self.style_map[start]
+                    anchor.row_span = anchor.row_span + 1 if isinstance(anchor.row_span, int) else 2
+                    self.merged_into[cell] = start
+            previous = current
 
     def __iter__(self) -> Iterator[_Element]:
         yield from self.paragraphs
         for t in self.sub_tables.values():
             yield from t
+
+    def continuation_paragraphs(self) -> Iterator[_Element]:
+        "The paragraphs from cells that are merged into other cells"
+        for tc in self.merged_into:
+            yield from self.namespace.XPath('./w:p')(tc)
+        for t in self.sub_tables.values():
+            yield from t.continuation_paragraphs()
 
     def apply_markup(self, rmap: dict[_Element, HtmlElement], page: PageProperties, parent: HtmlElement | None = None) -> None:
         table = TABLE('\n\t\t')
@@ -751,20 +778,30 @@ class Table:
             parent.insert(idx, table)
         else:
             parent.append(table)
+        html_cells: dict[_Element, HtmlElement] = {}
         for row in self.namespace.XPath('./w:tr')(self.tbl):
             tr = TR('\n\t\t\t')
             style_map[tr] = self.style_map[row]
             tr.tail = '\n\t\t'
             table.append(tr)
+            # HTML has no gridBefore. Reserve the skipped columns so that cells
+            # following a vertical continuation stay in their original columns.
+            if skipped := self.leading_columns.get(row):
+                tr.append(TD(colspan=str(skipped)))
             for tc in self.namespace.XPath('./w:tc')(row):
-                td = TD()
-                style_map[td] = s = self.style_map[tc]
-                if s.col_span is not inherit:
-                    td.set('colspan', str(s.col_span))
-                if s.row_span is not inherit:
-                    td.set('rowspan', str(s.row_span))
-                td.tail = '\n\t\t\t'
-                tr.append(td)
+                origin = self.merged_into.get(tc)
+                if origin is None:
+                    td = TD()
+                    style_map[td] = s = self.style_map[tc]
+                    if s.col_span is not inherit:
+                        td.set('colspan', str(s.col_span))
+                    if s.row_span is not inherit:
+                        td.set('rowspan', str(s.row_span))
+                    td.tail = '\n\t\t\t'
+                    tr.append(td)
+                else:
+                    td = html_cells[origin]
+                html_cells[tc] = td
                 for x in self.namespace.XPath('./w:p|./w:tbl')(tc):
                     if x.tag.endswith('}p'):
                         td.append(rmap[x])
@@ -791,6 +828,7 @@ class Tables:
         self.tables: list[Table] = []
         self.para_map: dict[_Element, Table] = {}
         self.sub_tables: set[_Element] = set()
+        self.placeholders: set[HtmlElement] = set()
         self.namespace = namespace
 
     def register(self, tbl: _Element, styles: Styles) -> None:
@@ -803,6 +841,19 @@ class Tables:
         rmap = {v: k for k, v in object_map.items()}
         for table in self.tables:
             table.apply_markup(rmap, page_map[table.tbl])
+        # Word ignores the empty paragraphs of merged away cells, in particular,
+        # they do not use up list numbers
+        self.placeholders = {p for table in self.tables for p in map(rmap.__getitem__, table.continuation_paragraphs()) if is_blank(p)}
+
+    def remove_merge_placeholders(self) -> None:
+        # Even empty paragraphs must stay attached until frames and lists have
+        # been processed. Keep content, bookmarks and any generated structure.
+        for p in self.placeholders:
+            # Headings included, so that no empty entries are added to the ToC
+            if p.tag in {'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'} and not any(x.get('id') for x in p.iter()):
+                parent = p.getparent()
+                if parent is not None and parent.tag == 'td':
+                    parent.remove(p)
 
     def para_style(self, p: _Element | None) -> ParagraphStyle | None:
         table = self.para_map.get(p, None)

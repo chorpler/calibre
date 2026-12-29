@@ -13,7 +13,7 @@ from calibre.ebooks.docx.writer.images import ImagesManager
 from calibre.ebooks.docx.writer.links import LinksManager
 from calibre.ebooks.docx.writer.lists import ListsManager
 from calibre.ebooks.docx.writer.notes import NotesManager
-from calibre.ebooks.docx.writer.styles import FloatSpec, StylesManager
+from calibre.ebooks.docx.writer.styles import FloatSpec, StylesManager, border_edges
 from calibre.ebooks.docx.writer.tables import Table
 from calibre.ebooks.oeb.base import XPath, barename
 from calibre.utils.localization import lang_as_iso639_1
@@ -152,6 +152,10 @@ class TextRun:
             return True
         return False
 
+    def is_blank(self) -> bool:
+        # Only collapsible whitespace and line breaks, which white-space: pre makes out of whitespace
+        return all(text is None or (isinstance(text, str) and not text.strip(COLLAPSIBLE_WS)) for text, preserve_whitespace, bookmark in self.texts)
+
     @property
     def has_text(self) -> bool:
         return any(isinstance(text, str) for text, preserve_whitespace, bookmark in self.texts)
@@ -211,6 +215,9 @@ class NoteReferenceRun(TextRun):
     def is_empty(self) -> bool:
         return False
 
+    def is_blank(self) -> bool:
+        return False
+
 
 def note_reference_style_id(notes_type: NotesType) -> str:
     return 'FootnoteReference' if notes_type == 'footnotes' else 'EndnoteReference'
@@ -254,6 +261,8 @@ class Block:
         self.keep_lines = style['page-break-inside'] == 'avoid'
         self.page_break_after = False
         self.block_lang: str | None = None
+        # The position of the break for the last newline in preformatted text
+        self.final_newline: tuple[TextRun, int] | None = None
 
     def resolve_skipped(self, next_block: Block) -> None:
         if not self.is_empty():
@@ -277,6 +286,9 @@ class Block:
         ws = style['white-space']
         preserve_whitespace = ws in {'pre', 'pre-wrap', '-o-pre-wrap'}
         ts = self.styles_manager.create_text_style(style, is_parent_style=is_parent_style)
+        if not preserve_whitespace and self.ends_with_break():
+            # Like a browser, dont indent the new line with collapsible whitespace
+            text = text.lstrip(' \t' if ws == 'pre-line' else COLLAPSIBLE_WS)
         # Each source anchor has its own link tuple, even when its destination and tooltip match another anchor.
         if self.runs and self.runs[-1].accepts_content and ts == self.runs[-1].style and link is self.runs[-1].link and lang == self.runs[-1].lang:
             run = self.runs[-1]
@@ -286,12 +298,40 @@ class Block:
         if ignore_leading_whitespace and not preserve_whitespace:
             text = text.lstrip(COLLAPSIBLE_WS)
         if preserve_whitespace or ws == 'pre-line':
-            for line in text.splitlines():
-                run.add_text(line, preserve_whitespace, bookmark=bookmark, link=link)
+            for line in text.splitlines(keepends=True):
+                content = line.splitlines()[0]
+                run.add_text(content, preserve_whitespace, bookmark=bookmark, link=link)
                 bookmark = None
-                run.add_break()
+                if content != line:  # the line ends with a newline
+                    run.add_break()
+                    self.final_newline = run, len(run.texts) - 1
+            if bookmark is not None:  # there was no text, as for an empty anchor
+                run.add_text('', False, bookmark=bookmark, link=link)
         else:
             run.add_text(text, preserve_whitespace, bookmark=bookmark, link=link)
+
+    def ends_with_break(self) -> bool:
+        for run in reversed(self.runs):
+            if not run.accepts_content:
+                return False
+            for content, _, _ in reversed(run.texts):
+                if content != '':  # empty text is used to hold bookmarks
+                    return content is None
+        return False
+
+    def remove_final_newline(self) -> None:
+        "Like a browser, ignore a newline at the end of a block, in Word it would be an empty line"
+        if self.final_newline is None:
+            return
+        newline_run, pos = self.final_newline
+        for run in reversed(self.runs):
+            if not run.accepts_content:
+                return
+            for i in range(len(run.texts) - 1, -1, -1):
+                if run.texts[i][0] != '':  # empty text is used to hold bookmarks
+                    if run is newline_run and i == pos:
+                        del run.texts[i]
+                    return
 
     def add_break(self, clear: str = 'none', bookmark: str | None = None) -> None:
         if self.runs and self.runs[-1].accepts_content:
@@ -366,6 +406,14 @@ class Block:
         for bmark in end_bookmarks:
             makeelement(p, 'w:bookmarkEnd', w_id=bmark)
 
+    def is_blank(self) -> bool:
+        "True if there is nothing to see in this block, unlike is_empty() this ignores whitespace"
+        if self.force_not_empty or self.list_tag is not None or self.html_tag == 'hr' or self.style.background_color:
+            return False
+        if any(getattr(self.style, f'border_{edge}_width') and getattr(self.style, f'border_{edge}_style') != 'none' for edge in border_edges):
+            return False
+        return all(run.is_blank() for run in self.runs)
+
     def __repr__(self) -> str:
         return f'Block({self.runs!r})'
 
@@ -392,19 +440,34 @@ class Blocks:
         self.open_html_blocks: set[_Element] = set()
         self.html_tag_start_blocks: dict[_Element, Block] = {}
 
-    def current_or_new_block(self, html_tag: _Element, tag_style: St) -> Block:
-        return self.current_block or self.start_new_block(html_tag, tag_style)
+    def current_or_new_block(self, html_tag: _Element, tag_style: St, is_table_cell: bool = False) -> Block:
+        return self.current_block or self.start_new_block(html_tag, tag_style, is_table_cell=is_table_cell)
 
     def end_current_block(self) -> None:
-        if self.current_block is not None:
-            self.all_blocks.append(self.current_block)
-            if self.current_table is not None and self.current_table.current_row is not None:
-                self.current_table.add_block(self.current_block)
-            else:
-                self.block_map[self.current_block] = len(self.items)
-                self.items.append(self.current_block)
-                self.current_block.parent_items = self.items
-        self.current_block = None
+        block, self.current_block = self.current_block, None
+        if block is None:
+            return
+        # Text before the first row of a table, such as its caption, is placed before the table
+        table = next((t for t in reversed(self.tables) if t.has_rows), None)
+        if table is None:
+            self.block_map[block] = len(self.items)
+            self.items.append(block)
+            block.parent_items = self.items
+        elif table.needs_new_cell and block.is_blank():
+            # For example, the whitespace after a comment between two cells
+            self.discard_blank_block(block)
+            return
+        else:
+            table.add_block(block)
+        self.all_blocks.append(block)
+
+    def discard_blank_block(self, block: Block) -> None:
+        # Keep the targets of links, a table with rows always has a previous block
+        previous = self.all_blocks[-1]
+        previous.bookmarks.update(block.bookmarks)
+        previous.bookmarks.update(bookmark for run in block.runs for _, _, bookmark in run.texts if bookmark is not None)
+        if block.float_spec is not None:
+            block.float_spec.blocks.remove(block)
 
     def start_new_block(
         self, html_block: _Element, style: St, is_table_cell: bool = False, float_spec: FloatSpec | None = None, is_list_item: bool = False
@@ -438,12 +501,14 @@ class Blocks:
         self.tables.append(self.current_table)
 
     def start_new_row(self, html_tag: _Element, tag_style: St) -> None:
+        self.end_current_block()
         if self.current_table is None:
             self.start_new_table(html_tag)
         assert self.current_table is not None
         self.current_table.start_new_row(html_tag, tag_style)
 
     def start_new_cell(self, html_tag: _Element, tag_style: St) -> None:
+        self.end_current_block()
         if self.current_table is None:
             self.start_new_table(html_tag)
         assert self.current_table is not None
@@ -542,6 +607,21 @@ class Blocks:
                     block.block_lang = None
 
 
+def is_table_structure(html_tag: _Element, stylizer: Sz) -> bool:
+    """
+    True if the borders, margins, etc. of this element belong to a table or row
+    in Word. An element with display: table but no rows or cells, as used for
+    centering, is just a normal block.
+    """
+    display = stylizer.style(html_tag)._get('display')
+    if display in {'table-row', 'table-row-group', 'table-header-group', 'table-footer-group'}:
+        return True
+    return display in {'table', 'inline-table'} and any(
+        stylizer.style(child)._get('display') in {'table-row', 'table-cell', 'table-row-group', 'table-header-group', 'table-footer-group'}
+        for child in html_tag.iterchildren('*')
+    )
+
+
 class Convert:
     # Word does not apply default styling to hyperlinks, so we ensure they get
     # default styling (the conversion pipeline does not apply any styling to
@@ -608,13 +688,16 @@ class Convert:
                 remove_blocks.append((i, block))
         for pos, block in reversed(remove_blocks):
             self.blocks.delete_block_at(pos)
-        self.blocks.all_blocks[0].is_first_block = True
+        if self.blocks.all_blocks:
+            self.blocks.all_blocks[0].is_first_block = True
         self.blocks.apply_page_break_after()
         self.blocks.resolve_language()
         all_blocks = list(all_blocks)
         for blocks in self.note_blocks.values():
             blocks.resolve_language()
             all_blocks.extend(blocks.all_blocks)
+        for block in all_blocks:
+            block.remove_final_newline()
 
         if self.cover_img is not None:
             # cover_img is the Image from read_image() at this point
@@ -685,15 +768,19 @@ class Convert:
                     self.add_inline_tag(tagname, html_tag, tag_style, stylizer)
             elif display == 'list-item':
                 self.add_block_tag(tagname, html_tag, tag_style, stylizer, is_list_item=True)
-            elif display.startswith('table') or display == 'inline-table':
+            elif (display.startswith('table') or display == 'inline-table') and (tagname != 'img' or display == 'table-cell'):
                 if display == 'table-cell':
                     self.blocks.start_new_cell(html_tag, tag_style)
                     self.add_block_tag(tagname, html_tag, tag_style, stylizer, is_table_cell=True)
-                elif display == 'table-row':
-                    self.blocks.start_new_row(html_tag, tag_style)
-                elif display in {'table', 'inline-table'}:
-                    self.blocks.end_current_block()
-                    self.blocks.start_new_table(html_tag, tag_style)
+                else:
+                    if display == 'table-row':
+                        self.blocks.start_new_row(html_tag, tag_style)
+                    elif display in {'table', 'inline-table'}:
+                        self.blocks.end_current_block()
+                        self.blocks.start_new_table(html_tag, tag_style)
+                    if html_tag.text and html_tag.text.strip(COLLAPSIBLE_WS):
+                        # Captions and other text that is not in a cell
+                        self.add_block_tag(tagname, html_tag, tag_style, stylizer, float_spec=float_spec, is_table_cell=is_table_structure(html_tag, stylizer))
             elif tagname == 'img' and is_float:
                 # Image is floating so don't start a new paragraph for it
                 self.add_inline_tag(tagname, html_tag, tag_style, stylizer)
@@ -722,9 +809,6 @@ class Convert:
 
         # Now, process the tail if any
 
-        if display == 'table-row':
-            return  # We ignore the tail for these tags
-
         ignore_whitespace_tail = is_block or display.startswith('table')
         if not is_first_tag and html_tag.tail and (not ignore_whitespace_tail or html_tag.tail.strip(COLLAPSIBLE_WS)):
             # Ignore trailing space after a block tag, as otherwise it will
@@ -741,7 +825,7 @@ class Convert:
     def create_block_from_parent(self, html_tag: _Element, stylizer: Sz) -> Block:
         parent = html_tag.getparent()
         assert parent is not None  # all processed tags are inside <body>
-        block = self.blocks.current_or_new_block(parent, stylizer.style(parent))
+        block = self.blocks.current_or_new_block(parent, stylizer.style(parent), is_table_cell=is_table_structure(parent, stylizer))
         # Do not inherit page-break-before from parent
         block.page_break_before = False
         return block
@@ -786,12 +870,15 @@ class Convert:
         if anchor:
             bmark = self.bookmark_for_anchor(anchor, html_tag)
         if tagname == 'br':
-            if html_tag.tail or html_tag is not tuple(cast('_Element', html_tag.getparent()).iterchildren('*'))[-1]:
+            if not self.is_trailing_break(html_tag, stylizer):
                 block = self.create_block_from_parent(html_tag, stylizer)
                 block.add_break(
                     clear={'both': 'all', 'left': 'left', 'right': 'right'}.get(tag_style['clear'], 'none'),
                     bookmark=bmark,
                 )
+            elif self.blocks.current_block is not None:
+                # The newline before this ignored break is not at the end of the block
+                self.blocks.current_block.final_newline = None
         elif tagname == 'img':
             block = self.create_block_from_parent(html_tag, stylizer)
             self.images_manager.add_image(html_tag, block, stylizer, bookmark=bmark, link=self.current_link)
@@ -808,6 +895,51 @@ class Convert:
         elif bmark:
             block = self.create_block_from_parent(html_tag, stylizer)
             block.add_text('', tag_style, is_parent_style=False, bookmark=bmark, link=self.current_link, lang=self.current_lang)
+
+    def is_trailing_break(self, br: _Element, stylizer: Sz) -> bool:
+        """
+        Whether br is at the end of its line, where it has no effect in HTML
+        but would add an empty line in Word
+        """
+        parent = br.getparent()
+        assert parent is not None  # all processed tags are inside <body>
+        if br.tail and stylizer.style(parent)['white-space'] in {'pre', 'pre-wrap', '-o-pre-wrap', 'pre-line'}:
+            return False
+        # Look at what follows br and then what follows the inline elements containing it
+        elem = br
+        while True:
+            if elem.tail and elem.tail.strip(COLLAPSIBLE_WS):
+                return False
+            for sibling in elem.itersiblings():
+                if isinstance(sibling.tag, str) and not (style := stylizer.style(sibling)).is_hidden:
+                    tag = barename(sibling.tag)
+                    # Floated images do not start a new paragraph
+                    if tag == 'br' or (tag == 'img' and style['float'] in ('left', 'right')):
+                        return False
+                    if style['display'] not in ('inline', 'inline-block'):
+                        return True
+                    if tag == 'img' or self.has_inline_content(sibling, stylizer):
+                        return False
+                if sibling.tail and sibling.tail.strip(COLLAPSIBLE_WS):
+                    return False
+            elem = elem.getparent()
+            if elem is None or stylizer.style(elem)['display'] != 'inline':
+                return True
+
+    def has_inline_content(self, elem: _Element, stylizer: Sz) -> bool:
+        """
+        Whether there is any visible text, image or line break inside elem
+        """
+        if elem.text and elem.text.strip(COLLAPSIBLE_WS):
+            return True
+        for child in elem.iterchildren():
+            # Comments and processing instructions have no visible contents
+            if isinstance(child.tag, str) and not stylizer.style(child).is_hidden:
+                if barename(child.tag) in ('br', 'img') or self.has_inline_content(child, stylizer):
+                    return True
+            if child.tail and child.tail.strip(COLLAPSIBLE_WS):
+                return True
+        return False
 
     def bookmark_for_anchor(self, anchor: str, html_tag: _Element) -> str:
         return self.links_manager.bookmark_for_anchor(anchor, self.current_item, html_tag)

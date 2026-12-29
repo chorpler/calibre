@@ -9,6 +9,8 @@
 #define UNICODE
 #include <Python.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -53,7 +55,9 @@ static const uint8_t utf8_data[] = {
 };
 
 
-typedef enum UTF8State { UTF8_ACCEPT = 0, UTF8_REJECT = 1 } UTF8State;
+// The decoder has more states than these two, so the type cannot be an enum
+typedef uint8_t UTF8State;
+static const UTF8State UTF8_ACCEPT = 0, UTF8_REJECT = 1;
 
 uint32_t
 decode_utf8(UTF8State *state, uint32_t *codep, uint8_t byte) {
@@ -61,7 +65,7 @@ decode_utf8(UTF8State *state, uint32_t *codep, uint8_t byte) {
 
     *codep = (*state != UTF8_ACCEPT) ? (byte & 0x3fu) | (*codep << 6) : (0xff >> type) & (byte);
 
-    *state = (UTF8State)utf8_data[256 + *state * 16 + type];
+    *state = utf8_data[256 + *state * 16 + type];
     return *state;
 }
 
@@ -269,6 +273,7 @@ class Tokenizer {
         int32_t block_start,
         int32_t block_limit,
         bool for_query_or_aux,
+        bool offsets_only,
         token_callback_func callback,
         void *callback_ctx,
         BreakIterator &word_iterator,
@@ -286,6 +291,12 @@ class Tokenizer {
                     if (is_token_char(str.char32At(pos))) is_token = true;
                 }
                 if (is_token) {
+                    if (offsets_only) {
+                        rc = callback(callback_ctx, 0, "", 0, byte_offsets.at(token_start_pos), byte_offsets.at(token_end_pos));
+                        if (rc != SQLITE_OK) return rc;
+                        token_start_pos = token_end_pos;
+                        continue;
+                    }
                     icu::UnicodeString token(str, token_start_pos, token_end_pos - token_start_pos);
                     token.foldCase();
                     if ((rc = send_token(token, token_start_pos, token_end_pos, stemmer)) != SQLITE_OK) return rc;
@@ -348,6 +359,9 @@ class Tokenizer {
         int32_t offset = str.getChar32Start(0);
         int rc = SQLITE_OK;
         const bool for_query_or_aux = (flags & (FTS5_TOKENIZE_QUERY | FTS5_TOKENIZE_AUX)) != 0;
+        // Auxiliary functions such as snippet() and highlight() only use the
+        // positions of the tokens, so do not waste time producing their text
+        const bool offsets_only = (flags & FTS5_TOKENIZE_AUX) != 0;
         IteratorDescription state;
         state.language = "";
         state.script = USCRIPT_COMMON;
@@ -358,8 +372,8 @@ class Tokenizer {
             UChar32 ch = str.char32At(offset);
             if (at_script_boundary(state, ch)) {
                 if (offset > start_script_block_at) {
-                    if ((rc = tokenize_script_block(str, start_script_block_at, offset, for_query_or_aux, callback, callback_ctx, word_iterator, stemmer)) !=
-                        SQLITE_OK)
+                    if ((rc = tokenize_script_block(
+                             str, start_script_block_at, offset, for_query_or_aux, offsets_only, callback, callback_ctx, word_iterator, stemmer)) != SQLITE_OK)
                         return rc;
                 }
                 start_script_block_at = offset;
@@ -369,11 +383,324 @@ class Tokenizer {
             offset = str.moveIndex32(offset, 1);
         }
         if (offset > start_script_block_at) {
-            rc = tokenize_script_block(str, start_script_block_at, offset, for_query_or_aux, callback, callback_ctx, word_iterator, stemmer);
+            rc = tokenize_script_block(str, start_script_block_at, offset, for_query_or_aux, offsets_only, callback, callback_ctx, word_iterator, stemmer);
         }
         return rc;
     }
 };
+
+// Snippets {{{
+// The calibre_snippets() auxiliary function returns several snippets from a
+// document as a JSON array of strings, where SQLite's snippet() function
+// returns only one. The first is the snippet snippet() returns, the others are
+// centered on the earliest matches it does not contain, without overlapping.
+// Its arguments are those of snippet() followed by the maximum number of
+// snippets. The document is tokenized only once. The choice of the first
+// snippet and the highlighting are ported from snippet() and highlight() in
+// SQLite's ext/fts5/fts5_aux.c, which is in the public domain.
+
+// The offset and size are in tokens
+struct PhraseInstance {
+    int phrase, offset, size;
+};
+// Inclusive token positions, or for TokenSpan, the byte offsets of a token
+struct TokenRange {
+    int start, end;
+};
+typedef TokenRange TokenSpan;
+
+struct DocumentTokens {
+    const char *text;
+    std::vector<TokenSpan> tokens;
+    std::vector<int> sentence_starts;
+};
+
+static int
+collect_tokens(void *ctx, int flags, const char *token, int token_sz, int start, int end) {
+    (void)token;
+    (void)token_sz;
+    if (flags & FTS5_TOKEN_COLOCATED) return SQLITE_OK;
+    DocumentTokens *d = reinterpret_cast<DocumentTokens *>(ctx);
+    try {
+        const int pos = static_cast<int>(d->tokens.size());
+        if (pos > 0) {
+            // A token preceded by whitespace after a full stop or colon starts a sentence, as in snippet()
+            int i;
+            char c = 0;
+            for (i = start - 1; i >= 0; i--) {
+                c = d->text[i];
+                if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+            }
+            if (i != start - 1 && (c == '.' || c == ':')) d->sentence_starts.push_back(pos);
+        } else d->sentence_starts.push_back(0);
+        d->tokens.push_back({start, end});
+    } catch (std::bad_alloc const &) { return SQLITE_NOMEM; }
+    return SQLITE_OK;
+}
+
+class SnippetMaker {
+    const std::vector<PhraseInstance> &instances; // in the order of xInst(), which is by offset
+    const bool sorted;
+    const int num_phrases, doc_size, num_tokens;
+    const DocumentTokens &doc;
+    const int doc_len;
+    const std::string open, close, ellipsis;
+    std::vector<TokenRange> coalesced; // overlapping phrase instances are highlighted as one
+
+    size_t
+    first_instance_at_or_after(int offset) const {
+        if (!sorted) return 0;
+        return std::lower_bound(instances.begin(), instances.end(), offset, [](const PhraseInstance &x, int o) { return x.offset < o; }) - instances.begin();
+    }
+
+  public:
+    SnippetMaker(
+        const std::vector<PhraseInstance> &instances,
+        int num_phrases,
+        int doc_size,
+        int num_tokens,
+        const DocumentTokens &doc,
+        int doc_len,
+        const char *open,
+        const char *close,
+        const char *ellipsis)
+        : instances(instances),
+          sorted(std::is_sorted(instances.begin(), instances.end(), [](const PhraseInstance &a, const PhraseInstance &b) { return a.offset < b.offset; })),
+          num_phrases(num_phrases), doc_size(doc_size), num_tokens(num_tokens), doc(doc), doc_len(doc_len), open(open), close(close), ellipsis(ellipsis),
+          coalesced() {
+        for (const auto &x : instances) {
+            const int end = x.offset + x.size - 1;
+            if (coalesced.size() && x.offset <= coalesced.back().end) coalesced.back().end = std::max(coalesced.back().end, end);
+            else coalesced.push_back({x.offset, end});
+        }
+    }
+
+    // The score of the snippet starting at pos and, if adjusted is not NULL,
+    // the start that centers its matches, as fts5SnippetScore() computes them
+    int
+    score(int pos, int *adjusted) const {
+        std::vector<bool> seen(num_phrases);
+        int ans = 0, first = -1, last = 0;
+        const long long end = static_cast<long long>(pos) + num_tokens;
+        for (size_t i = first_instance_at_or_after(pos); i < instances.size(); i++) {
+            const PhraseInstance &x = instances[i];
+            if (x.offset >= pos && x.offset < end) {
+                ans += seen[x.phrase] ? 1 : 1000;
+                seen[x.phrase] = true;
+                if (first < 0) first = x.offset;
+                last = x.offset + x.size;
+            } else if (sorted && x.offset >= end) break;
+        }
+        if (adjusted) {
+            long long adj = first - (num_tokens - (last - first)) / 2;
+            if (adj + num_tokens > doc_size) adj = doc_size - num_tokens;
+            if (adj < 0) adj = 0;
+            *adjusted = static_cast<int>(adj);
+        }
+        return ans;
+    }
+
+    // The first token of the snippet snippet() returns
+    int
+    best_start() const {
+        int best_score = 0, ans = 0;
+        const std::vector<int> &ss = doc.sentence_starts;
+        // Only a strictly higher score replaces the best one, so a start that
+        // has already been scored is skipped. There is an instance per phrase
+        // for each match, so this matters for queries with many phrases.
+        int scored_offset = -1;
+        size_t scored_sentence = SIZE_MAX;
+        for (const auto &x : instances) {
+            if (x.offset == scored_offset) continue;
+            scored_offset = x.offset;
+            int adjusted, s = score(x.offset, &adjusted);
+            if (s > best_score) {
+                best_score = s;
+                ans = adjusted;
+            }
+            if (ss.size() && doc_size > num_tokens) {
+                // The start of the sentence containing this match
+                size_t jj = std::upper_bound(ss.begin(), ss.end(), x.offset) - ss.begin();
+                jj = jj ? jj - 1 : 0;
+                if (ss[jj] < x.offset && jj != scored_sentence) {
+                    scored_sentence = jj;
+                    s = score(ss[jj], NULL) + (ss[jj] == 0 ? 120 : 100);
+                    if (s > best_score) {
+                        best_score = s;
+                        ans = ss[jj];
+                    }
+                }
+            }
+        }
+        return ans;
+    }
+
+    // The text of the tokens from range_start to range_end with matches highlighted, as fts5HighlightCb() produces it
+    std::string
+    text(int range_start, int range_end) const {
+        std::string ans;
+        if (range_start > 0) ans += ellipsis;
+        size_t ci =
+            std::lower_bound(coalesced.begin(), coalesced.end(), range_start, [](const TokenRange &x, int o) { return x.start < o; }) - coalesced.begin();
+        int offset = 0;
+        bool is_open = false;
+        auto append = [&](int start, int end) { ans.append(doc.text + start, end - start); };
+        const int stop = std::min(range_end, static_cast<int>(doc.tokens.size()) - 1);
+        for (int pos = range_start; pos <= stop; pos++) {
+            const TokenSpan &t = doc.tokens[pos];
+            int cstart = ci < coalesced.size() ? coalesced[ci].start : -1, cend = ci < coalesced.size() ? coalesced[ci].end : -1;
+            if (range_start && pos == range_start) offset = t.start;
+            if (is_open && (pos <= cstart || cstart < 0) && t.start > offset) {
+                ans += close;
+                is_open = false;
+            }
+            if (pos == cstart && !is_open) {
+                append(offset, t.start);
+                ans += open;
+                offset = t.start;
+                is_open = true;
+            }
+            if (pos == cend) {
+                if (!is_open) {
+                    ans += open;
+                    is_open = true;
+                }
+                append(offset, t.end);
+                offset = t.end;
+                ci++;
+                cstart = ci < coalesced.size() ? coalesced[ci].start : -1;
+            }
+            if (pos == range_end) {
+                if (is_open) {
+                    if (cstart >= 0 && pos >= cstart) {
+                        append(offset, t.end);
+                        offset = t.end;
+                    }
+                    ans += close;
+                    is_open = false;
+                }
+                append(offset, t.end);
+                offset = t.end;
+            }
+        }
+        if (is_open) ans += close;
+        if (range_end >= doc_size - 1) append(offset, doc_len);
+        else ans += ellipsis;
+        return ans;
+    }
+
+    std::vector<std::string>
+    snippets(int max_snippets) const {
+        std::vector<std::string> ans;
+        const int first = best_start();
+        // The token ranges of the snippets so far, which do not overlap, as start to end
+        std::map<int, int> taken{{first, first + num_tokens - 1}};
+        ans.push_back(text(first, first + num_tokens - 1));
+        const int last_token = static_cast<int>(doc.tokens.size()) - 1;
+        for (const auto &c : coalesced) {
+            if (static_cast<int>(ans.size()) >= max_snippets) break;
+            // Only the ranges on either side of the match need to be checked
+            int lo = 0, hi = last_token;
+            const auto next = taken.upper_bound(c.end);
+            if (next != taken.end()) hi = std::min(hi, next->first - 1);
+            if (next != taken.begin()) {
+                const int prev_end = std::prev(next)->second;
+                if (prev_end >= c.start) continue;
+                lo = prev_end + 1;
+            }
+            // Center the snippet on the match, within the tokens no other snippet has
+            int begin = c.start - std::max(0, num_tokens - (c.end - c.start + 1)) / 2;
+            int end = begin + num_tokens - 1;
+            if (end > hi) {
+                begin -= end - hi;
+                end = hi;
+            }
+            if (begin < lo) {
+                begin = lo;
+                end = std::min(hi, begin + num_tokens - 1);
+            }
+            taken.emplace(begin, end);
+            std::string s = text(begin, end);
+            // The same passage can occur more than once in a document
+            if (std::find(ans.begin(), ans.end(), s) == ans.end()) ans.push_back(std::move(s));
+        }
+        return ans;
+    }
+};
+
+static void
+append_json_string(std::string &out, const std::string &s) {
+    static const char hex[] = "0123456789abcdef";
+    out += '"';
+    for (const unsigned char c : s) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += static_cast<char>(c);
+        } else if (c < 0x20) {
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 0xf];
+        } else out += static_cast<char>(c);
+    }
+    out += '"';
+}
+
+static void
+calibre_snippets(const Fts5ExtensionApi *api, Fts5Context *fts, sqlite3_context *ctx, int num_args, sqlite3_value **args) {
+    if (num_args != 6) {
+        sqlite3_result_error(ctx, "wrong number of arguments to function calibre_snippets()", -1);
+        return;
+    }
+    const int col = sqlite3_value_int(args[0]);
+    auto text_arg = [&](int i) {
+        const char *ans = reinterpret_cast<const char *>(sqlite3_value_text(args[i]));
+        return ans ? ans : "";
+    };
+    const int num_tokens = static_cast<int>(std::min(std::max(sqlite3_value_int64(args[4]), static_cast<sqlite3_int64>(0)), static_cast<sqlite3_int64>(64)));
+    const int max_snippets = std::max(1, sqlite3_value_int(args[5]));
+    try {
+        int rc, num_instances, doc_len, doc_size;
+        DocumentTokens doc{};
+        if ((rc = api->xColumnText(fts, col, &doc.text, &doc_len)) != SQLITE_OK || (rc = api->xColumnSize(fts, col, &doc_size)) != SQLITE_OK ||
+            (rc = api->xInstCount(fts, &num_instances)) != SQLITE_OK) {
+            sqlite3_result_error_code(ctx, rc);
+            return;
+        }
+        if (!doc.text) {
+            sqlite3_result_text(ctx, "[]", -1, SQLITE_STATIC);
+            return;
+        }
+        std::vector<PhraseInstance> instances;
+        for (int i = 0; i < num_instances; i++) {
+            int phrase, icol, offset;
+            if ((rc = api->xInst(fts, i, &phrase, &icol, &offset)) != SQLITE_OK) {
+                sqlite3_result_error_code(ctx, rc);
+                return;
+            }
+            if (icol != col) continue;
+            if (offset > doc_size) {
+                sqlite3_result_error_code(ctx, SQLITE_CORRUPT_VTAB);
+                return;
+            }
+            instances.push_back({phrase, offset, api->xPhraseSize(fts, phrase)});
+        }
+        if ((rc = api->xTokenize(fts, doc.text, doc_len, &doc, collect_tokens)) != SQLITE_OK) {
+            sqlite3_result_error_code(ctx, rc);
+            return;
+        }
+        SnippetMaker maker(instances, api->xPhraseCount(fts), doc_size, num_tokens, doc, doc_len, text_arg(1), text_arg(2), text_arg(3));
+        std::string ans = "[";
+        for (const auto &s : maker.snippets(max_snippets)) {
+            if (ans.size() > 1) ans += ',';
+            append_json_string(ans, s);
+        }
+        ans += ']';
+        sqlite3_result_text64(ctx, ans.c_str(), ans.size(), SQLITE_TRANSIENT, SQLITE_UTF8);
+    } catch (std::bad_alloc const &) { sqlite3_result_error_nomem(ctx); } catch (...) {
+        sqlite3_result_error(ctx, "unknown error in calibre_snippets()", -1);
+    }
+}
+// }}}
 
 // boilerplate {{{
 static int
@@ -457,6 +784,11 @@ calibre_sqlite_extension_init(sqlite3 *db, char **pzErrMsg, const sqlite3_api_ro
     fts5api->xCreateTokenizer(fts5api, "calibre", reinterpret_cast<void *>(fts5api), &tok, NULL);
     fts5_tokenizer tok2 = {tok_create_with_stemming, tok_delete, tok_tokenize};
     fts5api->xCreateTokenizer(fts5api, "porter", reinterpret_cast<void *>(fts5api), &tok2, NULL);
+    rc = fts5api->xCreateFunction(fts5api, "calibre_snippets", NULL, calibre_snippets, NULL);
+    if (rc != SQLITE_OK) {
+        *pzErrMsg = (char *)"Failed to create the calibre_snippets() function";
+        return rc;
+    }
     return SQLITE_OK;
 }
 
@@ -512,10 +844,15 @@ tokenize(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "s#|pi", &text, &text_length, &remove_diacritics, &flags)) return NULL;
     const char *targs[2] = {"remove_diacritics", "2"};
     if (!remove_diacritics) targs[1] = "0";
-    Tokenizer t(targs, sizeof(targs) / sizeof(targs[0]));
     pyobject_raii ans(PyList_New(0));
     if (!ans) return NULL;
-    t.tokenize(ans.ptr(), flags, text, text_length, py_callback);
+    try {
+        Tokenizer t(targs, sizeof(targs) / sizeof(targs[0]));
+        t.tokenize(ans.ptr(), flags, text, text_length, py_callback);
+    } catch (std::bad_alloc const &) { return PyErr_NoMemory(); } catch (std::exception const &e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return NULL;
+    }
     return ans.detach();
 }
 

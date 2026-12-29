@@ -22,11 +22,12 @@ from lxml.etree import XPath as _XPath
 from calibre import as_unicode
 from calibre.ebooks.oeb.base import OEB_STYLES, XHTML, XHTML_MIME, rewrite_links, urldefrag, urlnormalize
 from calibre.ebooks.oeb.base import XPNSMAP as NAMESPACES
-from calibre.ebooks.oeb.polish.split import do_split, split_at_body_children
+from calibre.ebooks.oeb.polish.split import add_text, do_split, split_at_body_children
 from calibre.utils.localization import _
 from polyglot.urllib import unquote
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
     from optparse import Values
 
     from lxml.etree import _Element, _ElementTree
@@ -38,6 +39,9 @@ if TYPE_CHECKING:
 XPath = functools.partial(_XPath, namespaces=NAMESPACES)
 
 SPLIT_POINT_ATTR = 'csp'
+SPLIT_TABLE_ATTR = 'csptable'
+MIN_SPLIT_SIZE = 5 * 1024
+MAX_REPEATED_TABLE_HEADER_SIZE = 3 * 1024
 
 
 def tostring(root: _Element) -> bytes:
@@ -51,6 +55,124 @@ class SplitError(ValueError):
             self,
             _('Could not find reasonable point at which to split: %(path)s Sub-tree size: %(size)d KB') % dict(path=path, size=size),
         )
+
+
+def rows_crossed_by_rowspans(root: _Element) -> frozenset[_Element]:
+    "The table rows that cannot be split before, because a cell from an earlier row extends into them"
+    crossed = set()
+    tr = XHTML('tr')
+    for group in {row.getparent() for row in root.iter(tr)}:
+        assert group is not None  # a <tr> is never the root
+        remaining = 0
+        for row in group.iterchildren(tr):
+            if remaining > 0:
+                crossed.add(row)
+            remaining -= 1
+            for cell in row.iterchildren(XHTML('td'), XHTML('th')):
+                try:
+                    span = int(cell.get('rowspan', '1'))
+                except ValueError:
+                    continue
+                # zero means all the remaining rows
+                remaining = max(remaining, span - 1 if span else len(group))
+    return frozenset(crossed)
+
+
+def places_to_avoid_splitting(root: _Element) -> Iterator[frozenset[_Element]]:
+    """
+    Progressively smaller sets of elements to not split at. Splitting inside a
+    table row or between rows joined by a rowspan breaks the table, so it is
+    done only if there is nowhere else to split.
+    """
+    spanned = rows_crossed_by_rowspans(root)
+    tr = XHTML('tr')
+    rows = list(root.iter(tr))
+    outermost = True
+    # The elements inside rows, then inside rows of nested tables and so on, for
+    # the sake of tables used for layout. Not done with XPath as //h:tr//* takes
+    # quadratic time.
+    while inside := frozenset(x for row in rows for x in row.iterdescendants(etree.Element)):
+        yield inside | spanned
+        if outermost and spanned:
+            yield inside
+        outermost = False
+        rows = [x for x in inside if x.tag == tr]
+    if spanned:
+        yield spanned
+    yield frozenset()
+
+
+def repeat_table_header(table: _Element, continuation: _Element) -> None:
+    "Copy the column definitions and header of table into continuation, the part of it after a split point"
+    header = [
+        child
+        for tag in (XHTML('colgroup'), XHTML('col'), XHTML('thead'))
+        # Those containing the split point are still present
+        if continuation.find(tag) is None
+        for child in table.iterchildren(tag)
+    ]
+    # A large header would make the parts too large
+    if sum(len(tostring(x)) for x in header) > MAX_REPEATED_TABLE_HEADER_SIZE:
+        return
+    pos = 1 if len(continuation) and continuation[0].tag == XHTML('caption') else 0
+    for i, child in enumerate(header):
+        clone = copy.deepcopy(child)
+        for elem in clone.iter(etree.Element):
+            elem.attrib.pop('id', None)
+            elem.attrib.pop('name', None)
+            elem.set(SPLIT_POINT_ATTR, '1')  # splitting inside the copy achieves nothing
+        continuation.insert(pos + i, clone)
+
+
+def split_element_text(elem: _Element, ranges: Sequence[tuple[int, int]]) -> list[_Element]:
+    """
+    Copies of elem, each containing only the text in one of ranges (offsets into
+    the text of elem), inside the same markup. Carriage returns are removed.
+    """
+
+    def clone(src: _Element, parent: _Element | None, keep_anchors: bool) -> _Element:
+        attrib = {k: v for k, v in src.attrib.items() if keep_anchors or k not in ('id', 'name')}
+        if parent is None:
+            return src.makeelement(src.tag, attrib, nsmap=src.nsmap)
+        return etree.SubElement(parent, src.tag, attrib)
+
+    parts = [clone(elem, None, True)]
+    open_elements = [parts[0]]  # the copies of the elements containing the current position
+    pos = 0
+
+    def add(text: str) -> None:
+        nonlocal pos
+        text = text.replace('\r', '')
+        while True:
+            start, end = ranges[len(parts) - 1]
+            if chunk := text[max(0, start - pos) : max(0, end - pos)]:
+                add_text(open_elements[-1], chunk)
+            if pos + len(text) <= end or len(parts) == len(ranges):
+                break
+            parent = None
+            for i, src in enumerate(open_elements):
+                open_elements[i] = parent = clone(src, parent, False)
+            parts.append(open_elements[0])
+        pos += len(text)
+
+    def walk(src: _Element) -> None:
+        if src.text:
+            add(src.text)
+        for child in src:
+            if isinstance(child.tag, str):
+                open_elements.append(clone(child, open_elements[-1], True))
+                walk(child)
+                open_elements.pop()
+            else:  # comments and processing instructions
+                node = copy.copy(child)
+                node.tail = None
+                open_elements[-1].append(node)
+            if child.tail:
+                add(child.tail)
+
+    walk(elem)
+    parts[-1].tail = elem.tail
+    return parts
 
 
 class Split:
@@ -367,22 +489,57 @@ class FlowSplitter:
             return False
         return True
 
-    def split_text(self, text: str, root: _Element, size: int) -> list[str]:
+    def split_text(self, text: str, root: _Element, size: int) -> tuple[list[str], str]:
         self.log.debug(f'\t\t\tSplitting text of length: {len(text)}')
         rest = text.replace('\r', '')
-        parts = rest.split('\n\n')
+        for sep in ('\n\n', '\n'):
+            parts = rest.split(sep)
+            if max(map(len, parts)) <= size:
+                break
+        else:
+            raise SplitError('Cannot split as file contains a <pre> tag with a very large line', root)
         self.log.debug(f'\t\t\t\tFound {len(parts)} parts')
-        if max(map(len, parts)) > size:
-            raise SplitError('Cannot split as file contains a <pre> tag with a very large paragraph', root)
         ans: list[str] = []
-        buf = ''
-        for part in parts:
-            if len(buf) + len(part) < size:
-                buf += '\n\n' + part
+        buf = parts[0]
+        for part in parts[1:]:
+            if not buf or len(buf) + len(part) < size:
+                buf += sep + part
             else:
                 ans.append(buf)
                 buf = part
-        return ans
+        ans.append(buf)
+        return ans, sep
+
+    def split_pre(self, pre: _Element, root: _Element, size: int) -> bool:
+        "Replace pre with multiple <pre> tags having at most about size characters of text each"
+        frags, sep = self.split_text(str(pre.xpath('string()')), root, size)
+        if len(frags) < 2:
+            return False
+        ranges, start = [], 0
+        for frag in frags:
+            ranges.append((start, start + len(frag)))
+            start += len(frag) + len(sep)
+        parent = pre.getparent()
+        assert parent is not None  # a <pre> is never the root
+        i = parent.index(pre)
+        parent[i : i + 1] = split_element_text(pre, ranges)
+        return True
+
+    def split_pres_with_markup(self, root: _Element) -> bool:
+        """
+        Split large <pre> tags that contain other tags, such as <code>. Done only
+        when there is nowhere else to split, as it is better to keep them whole.
+        """
+        changed = False
+        for pre in XPath('//h:pre[*]')(root):
+            size = len(tostring(pre))
+            if size > self.max_flow_size * 0.5:
+                self.log.debug('\t\tSplitting large <pre> tag containing markup')
+                pre.attrib.pop(SPLIT_POINT_ATTR, None)
+                # The markup counts towards the size of the parts
+                text_size = len(str(pre.xpath('string()')))
+                changed |= self.split_pre(pre, root, int(0.2 * self.max_flow_size * text_size / size))
+        return changed
 
     def split_to_size(self, tree: _ElementTree) -> None:
         self.log.debug('\t\tSplitting...')
@@ -393,29 +550,39 @@ class FlowSplitter:
                 continue
             if pre.text and len(pre.text) > self.max_flow_size * 0.5:
                 self.log.debug('\t\tSplitting large <pre> tag')
-                frags = self.split_text(pre.text, root, int(0.2 * self.max_flow_size))
-                new_pres = []
-                for frag in frags:
-                    pre2 = copy.copy(pre)
-                    pre2.text = frag
-                    pre2.tail = ''
-                    new_pres.append(pre2)
-                new_pres[-1].tail = pre.tail
-                p = pre.getparent()
-                i = p.index(pre)
-                p[i : i + 1] = new_pres
+                self.split_pre(pre, root, int(0.2 * self.max_flow_size))
 
         split_point, before = self.find_split_point(root)
         if split_point is None:
+            if self.split_pres_with_markup(root):
+                self.split_to_size(tree)
+                return
             raise SplitError(self.item.href, root)
         self.log.debug('\t\t\tSplit point:', split_point.tag, tree.getpath(split_point))
 
+        tables = tuple(split_point.iterancestors(XHTML('table')))
+        for i, table in enumerate(tables):
+            table.set(SPLIT_TABLE_ATTR, str(i))
         trees = self.do_split(tree, split_point, before)
+        continuations = []
+        for i, table in enumerate(tables):
+            del table.attrib[SPLIT_TABLE_ATTR]
+            for t in trees:
+                for elem in t.getroot().xpath(f'//*[@{SPLIT_TABLE_ATTR}="{i}"]'):
+                    del elem.attrib[SPLIT_TABLE_ATTR]
+                    if t is trees[1]:
+                        continuations.append((table, elem))
         sizes = [len(tostring(t.getroot())) for t in trees]
-        if min(sizes) < 5 * 1024:
+        if min(sizes) < MIN_SPLIT_SIZE:
             self.log.debug('\t\t\tSplit tree too small')
+            self.discard_hopeless_split_points(root, split_point, sizes)
             self.split_to_size(tree)
             return
+
+        # Done after the size check above, so that the copies do not count towards it
+        for table, continuation in continuations:
+            repeat_table_header(table, continuation)
+        sizes[1] = len(tostring(trees[1].getroot()))
 
         for t, size in zip(trees, sizes):
             r = t.getroot()
@@ -428,6 +595,22 @@ class FlowSplitter:
                 self.log.debug(f'\t\t\tSplit tree still too large: {size / 1024.0} KB')
                 self.split_to_size(t)
 
+    def discard_hopeless_split_points(self, root: _Element, split_point: _Element, sizes: Sequence[int]) -> None:
+        """
+        If splitting before a row or list item leaves too little before it,
+        then so will splitting before any earlier one, and similarly for after.
+        Marking them all avoids trying every one of thousands of them in turn.
+        """
+        tag = split_point.tag
+        assert isinstance(tag, str)  # split points are always elements
+        if tag not in (XHTML('tr'), XHTML('dt'), XHTML('dd')):
+            return
+        elems = list(root.iter(tag))
+        i = elems.index(split_point)
+        before, after = sizes
+        for elem in (elems[:i] if before < MIN_SPLIT_SIZE else []) + (elems[i + 1 :] if after < MIN_SPLIT_SIZE else []):
+            elem.set(SPLIT_POINT_ATTR, '1')
+
     def find_split_point(self, root: _Element) -> tuple[_Element | None, bool]:
         '''
         Find the tag at which to split the tree rooted at `root`.
@@ -439,19 +622,21 @@ class FlowSplitter:
             * <p> tags
             * <br> tags
             * <li> tags
+            * <tr>, <dt> and <dd> tags
 
         We try to split in the "middle" of the file (as defined by tag counts.
+        Places inside table rows are used only when nothing else is available.
         '''
 
-        def pick_elem(elems: list[_Element]) -> _Element | None:
+        def pick_elem(elems: list[_Element], avoid: frozenset[_Element]) -> _Element | None:
             if elems:
-                elems = [i for i in elems if i.get(SPLIT_POINT_ATTR, '0') != '1']
+                elems = [i for i in elems if i.get(SPLIT_POINT_ATTR, '0') != '1' and i not in avoid]
                 if elems:
                     i = int(len(elems) // 2)
                     elems[i].set(SPLIT_POINT_ATTR, '1')
                     return elems[i]
 
-        for path in (
+        paths = (
             '//*[re:match(name(), "h[1-6]", "i")]',
             '/h:html/h:body/h:div',
             '//h:pre',
@@ -460,15 +645,20 @@ class FlowSplitter:
             '//h:div',
             '//h:br',
             '//h:li',
-        ):
-            elems = root.xpath(path, namespaces=NAMESPACES)
-            elem = pick_elem(elems)
-            if elem is not None:
-                try:
-                    XPath(elem.getroottree().getpath(elem))
-                except Exception:
-                    continue
-                return elem, True
+            '//h:tr',
+            '//h:dt',
+            '//h:dd',
+        )
+        for avoid in places_to_avoid_splitting(root):
+            for path in paths:
+                elems = root.xpath(path, namespaces=NAMESPACES)
+                elem = pick_elem(elems, avoid)
+                if elem is not None:
+                    try:
+                        XPath(elem.getroottree().getpath(elem))
+                    except Exception:
+                        continue
+                    return elem, True
 
         return None, True
 

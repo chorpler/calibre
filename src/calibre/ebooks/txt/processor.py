@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import regex
 
-from calibre import prepare_string_for_xml
+from calibre import prepare_string_for_xml, xml_replace_entities
 from calibre.ebooks.conversion.preprocess import DocAnalysis
 from calibre.ebooks.metadata.opf2 import OPFCreator
 from calibre.utils.cleantext import clean_ascii_chars
@@ -171,6 +171,8 @@ def create_markdown_object(extensions: Iterable[str] = DEFAULT_MD_EXTENSIONS) ->
     extensions = [x.lower() for x in extensions]
     extensions = [x for x in extensions if x in MD_EXTENSIONS]
     md = NotBrainDeadMarkdown(extensions=extensions)
+    # Number ordered lists from their first number, instead of from 1
+    md.parser.blockprocessors['olist'].LAZY_OL = False  # ty: ignore[missing-attribute]
     if 'toc' in extensions:
         # Run after the toc treeprocessor (priority 5) has assigned the ids
         md.treeprocessors.register(MakeHeadingIdsValid(md), 'calibre_valid_heading_ids', 4)
@@ -194,6 +196,8 @@ def convert_markdown_with_metadata(txt: str, title: str = '', extensions: Iterab
     html = md.convert(txt)
     mi = Metadata(title or _('Unknown'))
     m = md.Meta  # ty: ignore[missing-attribute]  # set by the meta extension
+    for values in m.values():
+        values[:] = map(xml_replace_entities, values)
     for k, v in {'date': 'pubdate', 'summary': 'comments'}.items():
         if v not in m and k in m:
             m[v] = m.pop(k)

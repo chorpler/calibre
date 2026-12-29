@@ -9,6 +9,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 from calibre.constants import cache_dir
+from calibre.db.utils import current_day
 from calibre.srv.auth import AuthController
 from calibre.srv.errors import HTTPForbidden
 from calibre.srv.library_broker import LibraryBroker, path_for_db
@@ -193,6 +194,13 @@ class Context:
         if self.user_manager.is_readonly(request_data.username):
             raise HTTPForbidden(f'The user {request_data.username} does not have permission to make changes')
 
+    def has_write_access(self, request_data: RequestData) -> bool:
+        try:
+            self.check_for_write_access(request_data)
+        except HTTPForbidden:
+            return False
+        return True
+
     def metadata_writable_library_ids(self, request_data: RequestData, library_ids: Iterable[str]) -> list[str]:
         # The libraries in which the user can change book metadata, see the
         # checks in check_for_write_access() and cdb_set_fields()
@@ -252,7 +260,7 @@ class Context:
     ) -> OrderedDict[str, list[Tag]]:
         restrict_to_ids = self.get_effective_book_ids(db, request_data, vl, report_parse_errors=report_parse_errors)
         # The sort order of hierarchical categories depends on their separators
-        key = restrict_to_ids, sort, first_letter_sort, tuple(sorted(db.hierarchy_separators().items()))
+        key = restrict_to_ids, sort, first_letter_sort, tuple(sorted(db.hierarchy_separators().items())), current_day()
         with self.lock:
             cache = self.library_broker.category_caches[db.server_library_id]
             old = cache.pop(key, None)
@@ -274,7 +282,7 @@ class Context:
         vl: str | None = '',
     ) -> bytes:
         restrict_to_ids = self.get_effective_book_ids(db, request_data, vl)
-        key = restrict_to_ids, opts
+        key = restrict_to_ids, opts, current_day()
         with self.lock:
             cache = self.library_broker.category_caches[db.server_library_id]
             old = cache.pop(key, None)
@@ -314,7 +322,7 @@ class Context:
                 return frozenset(), e
             return frozenset(), None
         query = query or ''
-        key = query, restrict_to_ids
+        key = query, restrict_to_ids, current_day()
         with self.lock:
             cache = self.library_broker.search_caches[db.server_library_id]
             old = cache.pop(key, None)
@@ -343,6 +351,8 @@ class Handler:
             self.auth_controller = AuthController(
                 user_credentials=ctx.user_manager,
                 prefer_basic_auth=prefer_basic_auth,
+                remote_user_auth=opts.remote_user_behind_reverse_proxy,
+                trusted_proxies=opts.trusted_proxies,
                 ban_time_in_minutes=opts.ban_for,
                 ban_after=opts.ban_after,
             )
@@ -357,6 +367,7 @@ class Handler:
         assert self.router.ctx is not None
         self.router.ctx.url_for = self.router.url_for
         self.dispatch = self.router.dispatch
+        self.accepts_body = self.router.accepts_body
 
     def _load_content_server_plugin_routes(self) -> None:
         from calibre.customize.ui import content_server_plugins

@@ -23,6 +23,7 @@ from calibre.srv.routes import json as json_postprocess
 
 if TYPE_CHECKING:
     from calibre.db.cache import Cache
+    from calibre.srv.auth import AuthController
     from calibre.srv.handler import Context
     from calibre.srv.http_response import RequestData
 
@@ -80,12 +81,12 @@ def error(rd: RequestData, err: ErrorSpec) -> JSONResponse:
     return {'code': code, 'message': message}
 
 
-def ban_key(rd: RequestData) -> str:
+def ban_key(ac: AuthController, rd: RequestData) -> str:
     # Failed logins via these endpoints are banned separately from other
     # logins, so that a device retrying with a stale password in the background
     # does not lock out everyone sharing its IP address, such as all users of a
     # reverse proxy
-    return f'kosync:{rd.remote_addr}'
+    return f'kosync:{ac.ban_key(rd)}'
 
 
 def log_warning(ctx: Context, msg: str) -> None:
@@ -93,7 +94,7 @@ def log_warning(ctx: Context, msg: str) -> None:
         ctx.log.warn(msg)
 
 
-def authorized_user(ctx: Context, rd: RequestData) -> str | None:
+def authorized_user(ctx: Context, rd: RequestData, record_failure: bool = True) -> str | None:
     username = rd.inheaders.get('X-Auth-User', '')
     key = rd.inheaders.get('X-Auth-Key', '')
     # Header values that are not valid UTF-8 are bytes
@@ -108,18 +109,30 @@ def authorized_user(ctx: Context, rd: RequestData) -> str | None:
     expected = md5((pw or '').encode('utf-8')).hexdigest().encode('ascii')
     if hmac.compare_digest(expected, key.lower().encode('utf-8')) and pw is not None:
         return username
+    if not record_failure:
+        return None
     log_warning(ctx, f'Failed KOReader sync login attempt from: {rd.remote_addr}')
     # Count failures towards bans, so that passwords cannot be guessed via
     # these endpoints
     if ctx.auth_controller is not None:
-        ctx.auth_controller.ban_list.failed(ban_key(rd))
+        ctx.auth_controller.ban_list.failed(ban_key(ctx.auth_controller, rd))
     return None
+
+
+def is_banned(ctx: Context, rd: RequestData) -> bool:
+    # Check both the global ban key and the kosync-specific ban key so a client banned
+    # from other connections is also banned from kosync automatically.
+    ac = ctx.auth_controller
+    return ac is not None and (ac.ban_list.is_banned(ac.ban_key(rd)) or ac.ban_list.is_banned(ban_key(ac, rd)))
+
+
+def accepts_progress(ctx: Context, rd: RequestData) -> bool:
+    return rd.method == 'PUT' and not is_banned(ctx, rd) and authorized_user(ctx, rd, record_failure=False) is not None
 
 
 def check_user(ctx: Context, rd: RequestData) -> tuple[str, None] | tuple[None, JSONResponse]:
     # Return the authorized username or an error response
-    ac = ctx.auth_controller
-    if ac is not None and (ac.ban_list.is_banned(rd.remote_addr) or ac.ban_list.is_banned(ban_key(rd))):
+    if is_banned(ctx, rd):
         log_warning(ctx, f'Too many KOReader sync login attempts from: {rd.remote_addr}')
         return None, error(rd, TOO_MANY_ATTEMPTS)
     username = authorized_user(ctx, rd)
@@ -157,6 +170,7 @@ def auth_user(ctx: Context, rd: RequestData) -> JSONResponse:
     '/kosync/syncs/progress/{document=""}',
     auth_required=False,
     methods=('GET', 'HEAD', 'PUT'),
+    accepts_body=accepts_progress,
     postprocess=json_postprocess,
     cache_control='no-cache',
 )

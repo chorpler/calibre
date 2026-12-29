@@ -91,9 +91,10 @@ class PreambleDiv:
             'cw<ri<rtf_______': self.__found_rtf_head_func,
             'cw<pf<par-def___': self.__para_def_func,
             'tx<nu<__________': self.__text_func,
+            'mi<mk<footnt-ind': self.__footnote_func,
             'cw<tb<row-def___': self.__row_def_func,
             'cw<sc<section___': self.__new_section_func,
-            'cw<sc<sect-defin': self.__new_section_func,
+            'cw<sc<sect-defin': self.__section_def_func,
             'cw<it<font-table': self.__found_font_table_func,
             'cw<it<colr-table': self.__found_color_table_func,
             'cw<ss<style-shet': self.__found_style_sheet_func,
@@ -129,6 +130,9 @@ class PreambleDiv:
         self.__individual_font = 0
         self.__old_font = 0
         self.__ob_group = 0  # depth of group
+        # The lines of the group that is open below the top level one, written
+        # to the body if the body starts inside that group
+        self.__pending: list[str] = []
         self.__font_table_final: str = ''
         self.__list_table_obj = list_table.ListTable(
             run_level=self.__run_level,
@@ -148,6 +152,7 @@ class PreambleDiv:
 
     def __rtf_head_func(self, line: str) -> None:
         if self.__ob_count == '0002':
+            self.__pending.append(line)
             self.__rtf_final = 'mi<mk<rtfhed-beg\n' + self.__rtf_final + 'mi<mk<rtfhed-end\n'
             self.__state = 'preamble'
         elif self.__token_info in {'tx<nu<__________', 'cw<pf<par-def___'}:
@@ -424,51 +429,52 @@ mi<tg<close_____<style-table
         pass
 
     def __para_def_func(self, line: str) -> None:
-        # if self.__ob_group == 1
-        # this tells dept of group
-        if self.__cb_count == '0002':
-            self.__state = 'body'
-            self.__write_preamble()
-        self.__write_obj.write(line)
+        self.__start_body_at_top_level(line)
 
     def __text_func(self, line: str) -> None:
         """
-        If the cb_count is less than 1, you have hit the body
-        For older RTF
-        Newer RTF should never have to use this function
+        The body can start with text, in groups of any depth, for example:
+        {\\b {\\line }text}
         """
-        if self.__cb_count == '':
-            cb_count = '0002'
-        else:
-            cb_count = self.__cb_count
-        # ignore previous lines
-        # should be
-        # if self.__ob_group == 1
-        # this tells dept of group
-        if cb_count == '0002':
-            self.__state = 'body'
-            self.__write_preamble()
-        self.__write_obj.write(line)
+        self.__start_body(line)
+
+    def __footnote_func(self, line: str) -> None:
+        # The reference to a footnote starts the body like text does, but the
+        # first section only starts at a paragraph definition or at text
+        self.__start_body('cw<pf<par-def___<nu<true\n' + line)
 
     def __row_def_func(self, line: str) -> None:
-        # if self.__ob_group == 1
-        # this tells dept of group
-        if self.__cb_count == '0002':
-            self.__state = 'body'
-            self.__write_preamble()
-        self.__write_obj.write(line)
+        self.__start_body_at_top_level(line)
 
     def __new_section_func(self, line: str) -> None:
+        # There is nothing for a section break to end. It is replaced, as the
+        # first section only starts at a paragraph definition or at text.
+        if self.__is_top_level():
+            self.__start_body('cw<pf<par-def___<nu<true\n')
+
+    def __section_def_func(self, line: str) -> None:
+        # unlike paragraph and row definitions, not kept when in a group
+        if self.__is_top_level():
+            self.__start_body(line)
+
+    def __start_body_at_top_level(self, line: str) -> None:
         """
-        This is new. The start of a section marks the end of the preamble
+        Definitions of paragraphs and rows start the body, unless they are in a
+        group, which could be part of the header. Those are kept in case text
+        follows in the same group.
         """
-        if self.__cb_count == '0002':
-            self.__state = 'body'
-            self.__write_preamble()
+        if self.__is_top_level():
+            self.__start_body(line)
         else:
-            sys.stderr.write('module is preamble_div\n')
-            sys.stderr.write('method is __new_section_func\n')
-            sys.stderr.write('bracket count should be 2?\n')
+            self.__pending.append(line)
+
+    def __is_top_level(self) -> bool:
+        # a group closed just below the top level also marks the body
+        return self.__ob_group == 1 or self.__cb_count == '0002'
+
+    def __start_body(self, line: str) -> None:
+        self.__state = 'body'
+        self.__write_preamble()
         self.__write_obj.write(line)
 
     def __write_preamble(self) -> None:
@@ -507,6 +513,12 @@ mi<tg<close_____<style-table
         # self.__write_obj.write('mi<mk<head_foot_<\n')
         # self.__write_obj.write('mi<tg<close_____<headers-and-footers\n')
         self.__write_obj.write('mi<mk<body-open_\n')
+        if self.__pending:
+            # The first section must start before the fields, pictures, etc.
+            # that can precede the text in the group
+            self.__write_obj.write('cw<pf<par-def___<nu<true\n')
+        self.__write_obj.write(''.join(self.__pending))
+        self.__pending.clear()
 
     def __preamble_func(self, line: str) -> None:
         """
@@ -516,6 +528,12 @@ mi<tg<close_____<style-table
         action = self.__state_dict.get(self.__token_info)
         if action:
             action(line)
+            if self.__state not in {'preamble', 'body'}:
+                # the current group is a header table
+                while self.__pending and not self.__pending.pop().startswith('ob<nu<open-brack'):
+                    pass
+        elif self.__ob_group > 1:
+            self.__pending.append(line)
 
     def make_preamble_divisions(self) -> list[ListInfo]:
         self.__initiate_values()
@@ -537,6 +555,8 @@ mi<tg<close_____<style-table
                 print(self.__state)
             assert action is not None
             action(line)
+            if self.__ob_group <= 1:
+                self.__pending.clear()
         read_obj.close()
         self.__write_obj.close()
         copy_obj = copy.Copy(bug_handler=self.__bug_handler)

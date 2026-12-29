@@ -1,0 +1,223 @@
+# vim:fileencoding=utf-8
+# License: GPL v3 Copyright: 2026, Kovid Goyal <kovid at kovidgoyal.net>
+from __python__ import hash_literals
+
+from elementmaker import E
+
+from dom import clear, make_link_a_button
+from modals import (
+    close_all_modals, create_custom_dialog, create_modal_container, error_dialog, is_modal_visible, progress_dialog, question_dialog,
+    set_modal_busy
+)
+from testing import assert_equal, assert_false, assert_true, test
+from widgets import create_button
+
+
+def press(elem, key, kw):
+    ev = new window.KeyboardEvent('keydown', Object.assign({'key': key, 'bubbles': True, 'cancelable': True}, kw))
+    elem.dispatchEvent(ev)
+    return ev
+
+
+def labelled_text(elem, attr):
+    return document.getElementById(elem.getAttribute(attr)).textContent
+
+
+@test
+def dialogs_are_named_and_their_controls_are_buttons():
+    mc = create_modal_container()
+    dialog = mc.dialog
+    try:
+        error_dialog('Could not save', 'The disk is full', 'Traceback: details')
+        assert_equal(dialog.getAttribute('role'), 'dialog')
+        assert_equal(dialog.getAttribute('aria-modal'), 'true')
+        assert_true('Could not save' in labelled_text(dialog, 'aria-labelledby'))
+        assert_equal(labelled_text(dialog, 'aria-describedby'), 'The disk is full')
+
+        close = dialog.lastChild
+        assert_equal(close.getAttribute('role'), 'button')
+        assert_equal(close.getAttribute('aria-label'), 'Close')
+        assert_true(close.hasAttribute('href'))
+        # Links are only in the Tab order of the viewer with a tabindex
+        assert_equal(close.getAttribute('tabindex'), '0')
+        assert_equal(create_button('OK').getAttribute('tabindex'), '0')
+        # but not ones that manage their own Tab order
+        assert_equal(make_link_a_button(E.a(tabindex='-1')).getAttribute('tabindex'), '-1')
+
+        # Show details can be reached with the keyboard, and moves focus to
+        # the details it reveals, since it is then hidden
+        show_details = [a for a in dialog.querySelectorAll('a.blue-link') if a.textContent is 'Show details'][0]
+        assert_equal(show_details.getAttribute('role'), 'button')
+        assert_true(show_details.hasAttribute('href'))
+        assert_equal(show_details.getAttribute('tabindex'), '0')
+        show_details.click()
+        assert_equal(show_details.style.display, 'none')
+        assert_equal(document.activeElement, show_details.nextSibling)
+        assert_true('Traceback: details' in document.activeElement.textContent)
+        close_all_modals()
+
+        # A progress dialog is named by its message, which also labels its bar
+        pd = progress_dialog('Loading books')
+        assert_equal(labelled_text(dialog, 'aria-labelledby'), 'Loading books')
+        assert_false(dialog.hasAttribute('aria-describedby'))
+        assert_equal(labelled_text(dialog.querySelector('progress'), 'aria-labelledby'), 'Loading books')
+        pd.close()
+    finally:
+        close_all_modals()
+
+
+@test
+def tab_stays_in_dialogs_and_enter_activates_the_focused_button():
+    mc = create_modal_container()
+    dialog = mc.dialog
+    outside = E.button('outside')
+    document.body.appendChild(outside)
+    answers = []
+    try:
+        question_dialog('Delete book', 'Really delete?', def (yes): answers.push(yes);)
+        no, yes = dialog.querySelectorAll('.button-box a')
+        close = dialog.lastChild
+        assert_equal(mc.focusable_elements(), [no, yes, close])
+
+        # Tab past the last control wraps to the first, and back
+        close.focus()
+        assert_true(press(close, 'Tab').defaultPrevented)
+        assert_equal(document.activeElement, no)
+        assert_true(press(no, 'Tab', {'shiftKey': True}).defaultPrevented)
+        assert_equal(document.activeElement, close)
+        # Tab within the dialog is left to the browser
+        no.focus()
+        assert_false(press(no, 'Tab').defaultPrevented)
+        # Shift+Tab from the dialog itself goes to its last control
+        dialog.focus()
+        assert_true(press(dialog, 'Tab', {'shiftKey': True}).defaultPrevented)
+        assert_equal(document.activeElement, close)
+        # Focus that escaped the dialog is brought back into it
+        outside.focus()
+        assert_true(press(mc.container, 'Tab').defaultPrevented)
+        assert_equal(document.activeElement, no)
+
+        # Enter on the No button is left to it, rather than answering Yes
+        assert_false(press(no, 'Enter').defaultPrevented)
+        assert_equal(answers, [])
+        # Elsewhere in the dialog, Enter still answers Yes
+        assert_true(press(dialog, 'Enter').defaultPrevented)
+        assert_equal(answers, [True])
+    finally:
+        close_all_modals()
+        outside.remove()
+
+
+def click(pressed, released):
+    # Like a browser, target the click at the nearest common ancestor of
+    # where the press started and ended
+    pressed.dispatchEvent(new window.PointerEvent('pointerdown', {'bubbles': True, 'cancelable': True}))
+    released.dispatchEvent(new window.PointerEvent('pointerup', {'bubbles': True, 'cancelable': True}))
+    target = pressed
+    while not target.contains(released):
+        target = target.parentNode
+    target.dispatchEvent(new window.MouseEvent('click', {'bubbles': True, 'cancelable': True}))
+
+
+@test
+def clicking_the_backdrop_closes_dialogs():
+    mc = create_modal_container()
+    backdrop, dialog = mc.container, mc.dialog
+    answers = []
+    try:
+        # A click on the backdrop is the same as the close button: No
+        question_dialog('Delete book', 'Really delete?', def (yes): answers.push(yes);)
+        click(dialog, dialog)
+        assert_true(is_modal_visible())
+        # A press that starts in the dialog, such as selecting text, and is
+        # released over the backdrop does not close it
+        click(dialog.firstChild, backdrop)
+        assert_true(is_modal_visible())
+        # Nor does one that starts over the backdrop and is released in it
+        click(backdrop, dialog.firstChild)
+        assert_true(is_modal_visible())
+        # A press the browser cancels is forgotten, so a later click with no
+        # press of its own does not close the dialog
+        for name in ('pointerdown', 'pointerup', 'pointercancel'):
+            backdrop.dispatchEvent(new window.PointerEvent(name, {'bubbles': True}))
+        backdrop.dispatchEvent(new window.MouseEvent('click', {'bubbles': True, 'cancelable': True}))
+        assert_true(is_modal_visible())
+        click(backdrop, backdrop)
+        assert_false(is_modal_visible())
+        assert_equal(answers, [False])
+
+        # Dialogs where a stray click would lose input can opt out
+        create_custom_dialog('Change password', def (parent, close_modal): pass;, close_on_backdrop_click=False)
+        click(backdrop, backdrop)
+        assert_true(is_modal_visible())
+        close_all_modals()
+
+        # Clicking outside a progress dialog does not abort it
+        aborted = []
+        pd = progress_dialog('Uploading', def (): aborted.push(True);)
+        click(backdrop, backdrop)
+        assert_true(is_modal_visible())
+        assert_equal(aborted, [])
+        pd.close()
+    finally:
+        close_all_modals()
+
+
+@test
+def stale_callbacks_do_not_affect_later_dialogs():
+    mc = create_modal_container()
+    first = {}
+    try:
+        # A dialog dismissed while it waits on a request, whose completion
+        # then tries to close it or show an error in it
+        create_custom_dialog('Deleting', def (parent, close_modal):
+            first.parent, first.close_modal = parent, close_modal
+        )
+        click(mc.container, mc.container)
+        assert_false(is_modal_visible())
+        error_dialog('Unrelated', 'Still here')
+        clear(first.parent)
+        first.close_modal()
+        assert_true(is_modal_visible())
+        assert_true('Still here' in mc.dialog.textContent)
+    finally:
+        close_all_modals()
+
+
+@test
+def busy_dialogs_are_not_closed_by_clicking_outside():
+    mc = create_modal_container()
+    try:
+        create_custom_dialog('Copy book', def (parent, close_modal):
+            set_modal_busy(parent)
+        )
+        click(mc.container, mc.container)
+        assert_true(is_modal_visible())
+        set_modal_busy(mc.dialog.querySelector('[data-modal-id]').firstChild, False)
+        click(mc.container, mc.container)
+        assert_false(is_modal_visible())
+    finally:
+        close_all_modals()
+
+
+@test
+def focus_stays_in_dialogs_that_replace_their_content():
+    mc = create_modal_container()
+    try:
+        create_custom_dialog('Delete book', def (parent, close_modal):
+            parent.appendChild(create_button('OK', action=def ():
+                clear(parent)
+                parent.appendChild(E.div('Deleting, please wait'))
+            ))
+        )
+        ok = mc.dialog.querySelector('.calibre-push-button')
+        ok.focus()
+        mc.content_observer.takeRecords()
+        ok.click()
+        records = mc.content_observer.takeRecords()
+        assert_true(records.length)
+        assert_equal(document.activeElement, document.body)
+        mc.on_content_changed(records)
+        assert_equal(document.activeElement, mc.dialog)
+    finally:
+        close_all_modals()

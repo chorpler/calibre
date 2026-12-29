@@ -19,9 +19,20 @@ from typing import IO, TYPE_CHECKING, NamedTuple, cast
 from calibre import force_unicode, guess_type
 from calibre.constants import __version__
 from calibre.srv.errors import HTTPSimpleResponse
-from calibre.srv.http_request import HTTPRequest, read_headers
+from calibre.srv.http_request import DiscardedBody, HTTPRequest, read_headers
 from calibre.srv.loop import WRITE
-from calibre.srv.utils import HTTP1, HTTP11, Cookie, MultiDict, get_translator_for_lang, header_as_str, http_date, socket_errors_socket_closed, sort_q_values
+from calibre.srv.utils import (
+    HTTP1,
+    HTTP11,
+    Cookie,
+    MultiDict,
+    get_translator_for_lang,
+    header_as_str,
+    http_date,
+    parse_q_values,
+    socket_errors_socket_closed,
+    sort_q_values,
+)
 from calibre.utils.monotonic import monotonic
 from calibre.utils.speedups import ReadOnlyFileBuffer
 from polyglot.builtins import error_message, reraise
@@ -110,17 +121,31 @@ def parse_multipart_byterange(buf: IO[bytes], content_type: str) -> list[tuple[i
 
 
 def parse_if_none_match(val: str) -> set[str]:  # {{{
-    return {x.strip() for x in val.split(',')}
+    # RFC 9110 requires weak comparison, so W/"x" matches "x"
+    return {x.strip().removeprefix('W/') for x in val.split(',')}
+
+
+# }}}
+
+
+def is_compressible_type(content_type: str) -> bool:  # {{{
+    ct = content_type.partition(';')[0]
+    return not ct or ct.startswith(('text/', 'image/svg')) or ct in COMPRESSIBLE_TYPES
 
 
 # }}}
 
 
 def acceptable_encoding(val: str | None, allowed: frozenset[str] = frozenset({'gzip'})) -> str | None:  # {{{
-    for x in sort_q_values(val):
-        x = x.lower()
-        if x in allowed:
-            return x
+    items = tuple((x.lower(), q) for x, q in parse_q_values(val))
+    # A wildcard stands for the encodings that are not listed explicitly
+    unlisted = allowed.difference(x for x, q in items)
+    for x, q in items:
+        if q > 0:
+            if x in allowed:
+                return x
+            if x == '*' and unlisted:
+                return min(unlisted)
 
 
 # }}}
@@ -292,6 +317,8 @@ class RequestData:  # {{{
     # Set by AuthController for authenticated requests
     username: str | None = None
     needs_db_write: bool = False
+    # True if the request had a body that was not stored, see Router.accepts_body()
+    body_discarded: bool = False
 
     method: str
     # The URL path, split into unquoted components
@@ -493,6 +520,8 @@ class StaticOutput:
 
 class HTTPConnection(HTTPRequest):
     use_sendfile = False
+    # Decides, from the headers alone, whether the body of a request is to be stored
+    body_filter: Callable[[RequestData], bool] | None = None
 
     def write(self, buf: OutputBuffer, end: int | None = None) -> bool:
         pos = buf.tell()
@@ -562,10 +591,18 @@ class HTTPConnection(HTTPRequest):
         if self.method == 'TRACE':
             msg = cast('str', force_unicode(self.request_line, 'utf-8')) + '\n' + inheaders.pretty()
             return self.simple_response(http.client.OK, msg, close_after_response=False)
+        body_discarded = isinstance(request_body_file, DiscardedBody)
+        if body_discarded:
+            request_body_file = BytesIO()
         request_body_file.seek(0)
+        data = self.create_request_data(inheaders, request_body_file)
+        data.body_discarded = body_discarded
+        self.queue_job(self.run_request_handler, data)
+
+    def create_request_data(self, inheaders: InHeaders, request_body_file: IO[bytes]) -> RequestData:
         outheaders: MultiDict[str] = MultiDict()
         # These are set by parse_request_line() and create_http_handler()
-        data = RequestData(
+        return RequestData(
             cast('str', self.method),
             cast('tuple[str, ...]', self.path),
             cast('MultiDict[str]', self.query),
@@ -583,7 +620,15 @@ class HTTPConnection(HTTPRequest):
             self.forwarded_for,
             self.request_original_uri,
         )
-        self.queue_job(self.run_request_handler, data)
+
+    def should_store_body(self, inheaders: InHeaders) -> bool:
+        if self.body_filter is None:
+            return True
+        try:
+            return self.body_filter(self.create_request_data(inheaders, BytesIO()))
+        except Exception:
+            self.log.exception('Failed to check if the request body should be stored')
+            return False
 
     def run_request_handler(self, data: RequestData) -> tuple[RequestData, object]:
         assert self.request_handler is not None
@@ -601,7 +646,7 @@ class HTTPConnection(HTTPRequest):
         self.log_access(status_code=http.client.REQUESTED_RANGE_NOT_SATISFIABLE, response_size=response_data.sz)
         self.response_ready(response_data)
 
-    def send_not_modified(self, etag: str | None = None) -> None:
+    def send_not_modified(self, outheaders: MultiDict[str], etag: str | None = None) -> None:
         buf = [
             f'{self.response_protocol} {http.client.NOT_MODIFIED} {http.client.responses[http.client.NOT_MODIFIED]}',
             'Content-Length: 0',
@@ -609,6 +654,9 @@ class HTTPConnection(HTTPRequest):
         ]
         if etag is not None:
             buf.append('ETag: ' + etag)
+        # RFC 9110 requires the headers that affect caching to be the same as for a 200
+        for header in ('Cache-Control', 'Content-Location', 'Expires', 'Vary'):
+            buf.extend(f'{header}: {value}' for value in outheaders.get(header, all=True))
         response_data = header_list_to_file(buf)
         self.log_access(status_code=http.client.NOT_MODIFIED, response_size=response_data.sz)
         self.response_ready(response_data)
@@ -789,7 +837,16 @@ class HTTPConnection(HTTPRequest):
             matched = '*' in none_match or (output.etag and output.etag in none_match)
             if matched:
                 if self.method in ('GET', 'HEAD'):
-                    self.send_not_modified(output.etag)
+                    # Whether the response would be compressed is not known
+                    # without generating it, so use the form of the ETag the client has
+                    etag = output.etag
+                    if f'W/{etag}' in header_as_str(request.inheaders.get('If-None-Match', '')):
+                        etag = f'W/{etag}'
+                    # For the same reason, send Vary even though the response
+                    # may be too small to be compressed, which is harmless
+                    if self.opts.compress_min_size > -1 and is_compressible_type(request.outheaders.get('Content-Type', '')):
+                        request.outheaders['Vary'] = 'Accept-Encoding'
+                    self.send_not_modified(request.outheaders, etag)
                 else:
                     self.simple_response(http.client.PRECONDITION_FAILED)
                 return
@@ -820,16 +877,17 @@ class HTTPConnection(HTTPRequest):
             output = dynamic_output(output(), outheaders, etag=output.etag)
         else:
             output = GeneratedOutput(output)  # ty: ignore[invalid-argument-type]
-        ct = outheaders.get('Content-Type', '').partition(';')[0]
-        compressible = not ct or ct.startswith(('text/', 'image/svg')) or ct.partition(';')[0] in COMPRESSIBLE_TYPES
-        compressible = (
-            compressible
+        # Whether the response is compressed for clients that accept it
+        negotiable = (
+            is_compressible_type(outheaders.get('Content-Type', ''))
             and request.status_code == http.client.OK
             # Only output of known length is compressed, generated output is sent as is
             and (opts.compress_min_size > -1 and output.content_length is not None and output.content_length >= opts.compress_min_size)
-            and acceptable_encoding(header_as_str(request.inheaders.get('Accept-Encoding', '')))
-            and not is_http1
         )
+        if negotiable:
+            # Caches must not use one form of the response for all clients
+            outheaders['Vary'] = 'Accept-Encoding'
+        compressible = negotiable and acceptable_encoding(header_as_str(request.inheaders.get('Accept-Encoding', ''))) and not is_http1
         accept_ranges = not compressible and output.accept_ranges and request.status_code == http.client.OK and not is_http1
         # output.accept_ranges is True only for ReadableOutput, which always has a content_length
         content_length = output.content_length
@@ -846,6 +904,12 @@ class HTTPConnection(HTTPRequest):
         if ranges is not None and not ranges:
             assert content_length is not None  # ranges are only computed when it is not None
             return self.send_range_not_satisfiable(content_length)
+        if ranges:
+            compressible = False  # ranges are of the uncompressed data
+
+        # The compressed and uncompressed forms of a response differ byte for
+        # byte, so they cannot share a strong ETag
+        response_etag = f'W/{output.etag}' if output.etag and compressible else output.etag
 
         for header in ('Accept-Ranges', 'Content-Encoding', 'Transfer-Encoding', 'ETag', 'Content-Length'):
             outheaders.pop(header, all=True)
@@ -853,18 +917,18 @@ class HTTPConnection(HTTPRequest):
         matched = '*' in none_match or (output.etag and output.etag in none_match)
         if matched:
             if self.method in ('GET', 'HEAD'):
-                self.send_not_modified(output.etag)
+                self.send_not_modified(request.outheaders, response_etag)
             else:
                 self.simple_response(http.client.PRECONDITION_FAILED)
             return
 
         output.ranges = None
 
-        if output.etag and self.method in ('GET', 'HEAD'):
-            outheaders.set('ETag', output.etag, replace_all=True)
+        if response_etag and self.method in ('GET', 'HEAD'):
+            outheaders.set('ETag', response_etag, replace_all=True)
         if accept_ranges:
             outheaders.set('Accept-Ranges', 'bytes', replace_all=True)
-        if compressible and not ranges:
+        if compressible:
             outheaders.set('Content-Encoding', 'gzip', replace_all=True)
             if getattr(output, 'content_length', None):
                 outheaders.set('Calibre-Uncompressed-Length', f'{output.content_length}')
@@ -893,7 +957,11 @@ class HTTPConnection(HTTPRequest):
         return output
 
 
-def create_http_handler(handler: Callable[[RequestData], object] | None = None, websocket_handler: WebSocketHandler | None = None) -> ConnectionFactory:
+def create_http_handler(
+    handler: Callable[[RequestData], object] | None = None,
+    websocket_handler: WebSocketHandler | None = None,
+    body_filter: Callable[[RequestData], bool] | None = None,
+) -> ConnectionFactory:
     from calibre.srv.web_socket import WebSocketConnection
 
     static_cache: dict[str, StaticOutput] = {}
@@ -909,6 +977,7 @@ def create_http_handler(handler: Callable[[RequestData], object] | None = None, 
     def wrapper(*args: object, **kwargs: object) -> WebSocketConnection:
         ans = WebSocketConnection(*args, **kwargs)
         ans.request_handler = handler
+        ans.body_filter = body_filter
         ans.websocket_handler = websocket_handler
         ans.static_cache = static_cache
         ans.translator_cache = translator_cache

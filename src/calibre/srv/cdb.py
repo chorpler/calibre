@@ -49,9 +49,9 @@ def cdb_run(ctx: Context, rd: RequestData, which: str, version: int) -> dict[str
     ct = {header_as_str(x).lower().partition(';')[0] for x in rd.inheaders.get('Content-Type', all=True)}
     try:
         if MSGPACK_MIME in ct:
-            args = msgpack_loads(raw)
+            args = msgpack_loads(raw, decode_records=False)
         elif 'application/json' in ct:
-            args = json_loads(raw)
+            args = json_loads(raw, decode_records=False)
         else:
             raise HTTPBadRequest('Only JSON or msgpack requests are supported')
     except Exception:
@@ -61,12 +61,15 @@ def cdb_run(ctx: Context, rd: RequestData, which: str, version: int) -> dict[str
     try:
         result = m.implementation(db, partial(ctx.notify_changes, db.backend.library_path), *args)
     except Exception as err:
+        # File system errors contain paths on the server, as do tracebacks, so
+        # only users who can change the library get the latter
+        msg = (err.strerror or 'File system error') if isinstance(err, OSError) else as_unicode(err)
         tb = ''
-        if not getattr(err, 'suppress_traceback', False):
+        if not getattr(err, 'suppress_traceback', False) and ctx.has_write_access(rd):
             import traceback
 
             tb = traceback.format_exc()
-        return {'err': as_unicode(err), 'tb': tb}
+        return {'err': msg, 'tb': tb}
     return {'result': result}
 
 
@@ -174,9 +177,9 @@ def load_payload_data(rd: RequestData) -> dict:
     ct = {header_as_str(x).lower().partition(';')[0] for x in rd.inheaders.get('Content-Type', all=True)}
     try:
         if MSGPACK_MIME in ct:
-            return msgpack_loads(raw)
+            return msgpack_loads(raw, decode_records=False)
         elif 'application/json' in ct:
-            return json_loads(raw)
+            return json_loads(raw, decode_records=False)
         else:
             raise HTTPBadRequest('Only JSON or msgpack requests are supported')
     except Exception:
@@ -219,6 +222,8 @@ def cdb_set_fields(ctx: Context, rd: RequestData, book_id: int, library_id: str 
                 raise HTTPBadRequest('Cover data must be either JPEG or PNG')
         dirtied |= db.set_cover({book_id: cdata})
 
+    # Check all the new files before changing any format
+    new_formats = []
     added_formats = changes.pop('added_formats', False)
     if added_formats:
         for data in added_formats:
@@ -233,12 +238,15 @@ def cdb_set_fields(ctx: Context, rd: RequestData, book_id: int, library_id: str 
                     fmt_data = from_base64_bytes(data['data_url'].split(',', 1)[-1])
                 except Exception:
                     raise HTTPBadRequest('Format data is not valid base64 encoded data')
-                if db.add_format(book_id, fmt, ReadOnlyFileBuffer(fmt_data)):  # ty: ignore[invalid-argument-type]
-                    dirtied.add(book_id)
+                new_formats.append((fmt, fmt_data))
+    # Remove before adding, as import plugins can turn a new file into a format that is being removed
     removed_formats = changes.pop('removed_formats', False)
     if removed_formats:
         db.remove_formats({book_id: list(removed_formats)})
         dirtied.add(book_id)
+    for fmt, fmt_data in new_formats:
+        if db.add_format(book_id, fmt, ReadOnlyFileBuffer(fmt_data)):  # ty: ignore[invalid-argument-type]
+            dirtied.add(book_id)
 
     for field, value in changes.items():
         if field == 'languages' and value:

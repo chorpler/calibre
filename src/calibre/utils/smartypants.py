@@ -371,6 +371,10 @@ if TYPE_CHECKING:
 # style added by Kovid
 tags_to_skip_regex = re.compile(r'<(/)?(style|pre|code|kbd|script|math)[^>]*>', re.IGNORECASE)
 self_closing_regex = re.compile(r'/\s*>$')
+# Tags that start or end a line of text. Table cells are left out as a lone quote in them is usually a ditto mark
+new_line_regex = re.compile(r'</?(?:address|article|aside|blockquote|body|br|(?:fig)?caption|d[dt]|div|footer|h[1-6r]|header|li|p|section)\b', re.IGNORECASE)
+# The content of these elements is not markup, so < in it does not start a tag
+raw_text_tag_regex = re.compile(r'<(script|style)(?=[\s/>])', re.IGNORECASE)
 
 # internal functions below here
 
@@ -450,6 +454,8 @@ def smartyPants(text: str, attr: str = '1') -> str:
     in_pre = False
 
     prev_token_last_char = ''
+    last_text_char = ''  # like prev_token_last_char but not reset at the end of a line
+    after_opening_tag = False
     # This is a cheat, used to get some context
     # for one-character tokens that consist of
     # just a quote char. What we do is remember
@@ -457,13 +463,17 @@ def smartyPants(text: str, attr: str = '1') -> str:
     # token, to use as context to curl single-
     # character quote tokens correctly.
 
-    for cur_token in tokens:
+    for i, cur_token in enumerate(tokens):
         if cur_token[0] == 'tag':
             # Don't mess with quotes inside some tags.  This does not handle self <closing/> tags!
             result.append(cur_token[1])
+            if not cur_token[1].startswith(('<!', '<?')):
+                after_opening_tag = not cur_token[1].startswith('</') and self_closing_regex.search(cur_token[1]) is None
+            if new_line_regex.match(cur_token[1]) is not None:
+                prev_token_last_char = ''
             skip_match = tags_to_skip_regex.match(cur_token[1])
             if skip_match is not None:
-                is_self_closing = self_closing_regex.search(skip_match.group()) is not None
+                is_self_closing = self_closing_regex.search(cur_token[1]) is not None
                 if not is_self_closing:
                     if not skip_match.group(1):
                         skipped_tag_stack.append(skip_match.group(2).lower())
@@ -490,34 +500,40 @@ def smartyPants(text: str, attr: str = '1') -> str:
                 t = backticks_func(t)
 
                 if do_quotes != 0:
+                    context = prev_token_last_char
+                    if t in ('"', "'"):
+                        next_tag = tokens[i + 1][1] if i + 1 < len(tokens) else ''
+                        if next_tag.startswith('</') and new_line_regex.match(next_tag) is not None:
+                            # A quote ending a line closes, it is usually a ditto mark when alone on it
+                            context = last_text_char
                     if t == "'":
                         # Special case: single-character ' token
-                        if re.match(r'\S', prev_token_last_char):
+                        if re.match(r'\S', context):
                             t = '&#8217;'
                         else:
                             t = '&#8216;'
                     elif t == '"':
                         # Special case: single-character " token
-                        if re.match(r'\S', prev_token_last_char):
+                        if re.match(r'\S', context):
                             t = '&#8221;'
                         else:
                             t = '&#8220;'
 
                     else:
                         # Normal case:
-                        t = educateQuotes(t)
+                        t = educateQuotes(t, prev_token_last_char, after_opening_tag)
 
                 t = stupefy_func(t)
 
-            prev_token_last_char = last_char
+            prev_token_last_char = last_text_char = last_char
             result.append(t)
 
     return ''.join(result)
 
 
-def educateQuotes(text: str) -> str:
+def educateQuotes(text: str, prev_char: str = '', after_opening_tag: bool = False) -> str:
     '''
-    Parameter:  String.
+    Parameter:  String, the character before it, if any, and whether an opening tag precedes it.
 
     Returns:    The string, with "educated" curly quote HTML entities.
 
@@ -525,12 +541,19 @@ def educateQuotes(text: str) -> str:
     Example output: &#8220;Isn&#8217;t this fun?&#8221;
     '''
 
-    punct_class = r'''[!"#\$\%'()*+,-.\/:;<=>?\@\[\\\]\^_`{|}~]'''
-
-    # Special case if the very first character is a quote
-    # followed by punctuation at a non-word-break. Close the quotes by brute force:
-    text = re.sub(rf'''^'(?={punct_class}\\B)''', r'''&#8217;''', text)
-    text = re.sub(rf'''^"(?={punct_class}\\B)''', r'''&#8221;''', text)
+    # Special case if the very first character is a quote that directly follows
+    # the text before a tag, for example: "<i>Emma</i>", or <i>Emma</i>'s. It is
+    # left alone if a word follows it, even after an ellipsis: <b>Emma:</b>"...no"
+    # After an opening tag it may well be an opening quote, so leave it alone
+    # before a dash or quoted punctuation: <span>"-5"</span> or <i>"?"</i>
+    if re.match(r'''[^\s"'(\[{]''', prev_char) is not None:
+        for quote, entity, extra in (("'", '&#8217;', r'|(?i:[dmst]|ll|re|ve)\b'), ('"', '&#8221;', '')):
+            closes = r'\s|&nbsp;|(?!(?:&#8230;|\.\.\.)\w)'
+            if after_opening_tag:
+                closes += rf'(?![–—-]|&[mn]dash;|&#821[12];|(?:[?!*#.]|&#8230;|\. (?=\.))+{quote})\W\B'
+            else:
+                closes += r'\W\B|[–—-]|&[mn]dash;'
+            text = re.sub(rf'^{quote}(?={closes}{extra})', entity, text)
 
     # Special case for double sets of quotes, e.g.:
     #   <p>He said, "'Quoted' words in a larger quote."</p>
@@ -823,7 +846,22 @@ def _tokenize(html: str) -> list[list[str]]:
     # match = r'''(?: <! ( -- .*? -- \s* )+ > ) |  # comments
     # (?: <\? .*? \?> ) |  # directives
     # %s  # nested tags       ''' % (nested_tags,)
-    tag_soup = re.compile(r'''([^<]*)(<[^>]*>)''')
+    # The first alternative matches only well formed start tags, as their quoted
+    # attribute values can contain >. Everything else ends at the first >, so
+    # that a stray < or quote cannot swallow the markup that follows it.
+    tag_soup = re.compile(
+        r'''
+        ([^<]*)
+        (
+            <[a-zA-Z][^\s/<>"'=]*+
+            (?: \s++ [^\s/<>"'=]++ (?: \s*+ = \s*+ (?: "[^"]*+" | '[^']*+' | [^\s"'<>`]++ ) )?+ )*+
+            \s*+ /?+ >
+        |
+            <[^>]*>
+        )
+        ''',
+        re.VERBOSE,
+    )
 
     token_match = tag_soup.search(html)
 
@@ -832,10 +870,21 @@ def _tokenize(html: str) -> list[list[str]]:
         if token_match.group(1):
             tokens.append(['text', token_match.group(1)])
 
-        tokens.append(['tag', token_match.group(2)])
+        tag = token_match.group(2)
+        tokens.append(['tag', tag])
 
         previous_end = token_match.end()
-        token_match = tag_soup.search(html, token_match.end())
+        raw_match = raw_text_tag_regex.match(tag)
+        if raw_match is not None and self_closing_regex.search(tag) is None:
+            end_tag = re.compile(rf'</{raw_match.group(1)}(?=[\s/>])', re.IGNORECASE).search(html, previous_end)
+            if end_tag is not None:
+                content = html[previous_end : end_tag.start()]
+                # A nested tag of the same name, as used with document.write(), must
+                # be tokenized so that it is paired with its own end tag
+                if content and re.search(rf'<{raw_match.group(1)}(?=[\s/>])', content, re.IGNORECASE) is None:
+                    tokens.append(['text', content])
+                    previous_end = end_tag.start()
+        token_match = tag_soup.search(html, previous_end)
 
     if previous_end < len(html):
         tokens.append(['text', html[previous_end:]])
@@ -844,6 +893,7 @@ def _tokenize(html: str) -> list[list[str]]:
 
 
 def run_tests(return_tests: bool = False) -> unittest.TestSuite | None:
+    import html
     import unittest
 
     sp = smartyPants
@@ -880,6 +930,26 @@ def run_tests(return_tests: bool = False) -> unittest.TestSuite | None:
 
             self.assertEqual(sp('''<script/><p>It's ok</p>'''), '''<script/><p>It&#8217;s ok</p>''')
 
+        def test_attributes_containing_gt(self) -> None:
+            for tag in ('<img alt="A -> B"/>', "<img alt='A -> B'/>", '<img alt = "it\'s > B" src="b.png">', '<a href=x?y=z title="a>b">'):
+                self.assertEqual(sp(f'<p>{tag}"abc"</p>'), f'<p>{tag}&#8220;abc&#8221;</p>')
+            self.assertEqual(sp('<code title="a/>b">"q"</code>'), '<code title="a/>b">"q"</code>')
+
+        def test_malformed_markup_is_contained(self) -> None:
+            for prefix in (
+                '<p title="unclosed>',
+                '<script>if(i<n){s="x>y"}</script>',
+                '<script>if(i<n){}</script>',
+                '<SCRIPT>s="<code>"</SCRIPT >',
+                '<style>a::after{content:"<pre>"}</style>',
+            ):
+                self.assertEqual(sp(f'{prefix}<p>"abc"</p>'), f'{prefix}<p>&#8220;abc&#8221;</p>')
+
+        def test_nested_raw_text_tags(self) -> None:
+            for name in ('script', 'style'):
+                element = f'<{name}>w("<{name}></{name}>"); x = "y"</{name}>'
+                self.assertEqual(sp(element), element)
+
         def test_ordinal_numbers(self) -> None:
             self.assertEqual(sp('21st century'), '21st century')  # no effect.
             self.assertEqual(sp('3rd'), '3rd')  # no effect.
@@ -887,6 +957,34 @@ def run_tests(return_tests: bool = False) -> unittest.TestSuite | None:
         def test_educated_quotes(self) -> None:
             self.assertEqual(sp('''"Isn't this fun?"'''), '''&#8220;Isn&#8217;t this fun?&#8221;''')
             self.assertEqual(sp("'abc'"), '&#8216;abc&#8217;')
+
+        def test_quotes_next_to_tags(self) -> None:
+            def ae(src: str, expected: str) -> None:
+                self.assertEqual(html.unescape(sp(src)), expected)
+
+            for after, expected in {'.': '.', ', b': ', b', '?': '?', ')': ')', ' b': ' b', '-b': '-b', '--b': '—b', '... b': '… b'}.items():
+                ae(f'"<i>a</i>"{after}', f'“<i>a</i>”{expected}')
+                ae(f"'<i>a</i>'{after}", f'‘<i>a</i>’{expected}')
+            ae("<i>a</i>'s, <i>I</i>'ve, <i>I</i>'M", '<i>a</i>’s, <i>I</i>’ve, <i>I</i>’M')
+            ae('<b>a:</b>"b", <b>a:</b>"...b", (<i>"?"</i>)', '<b>a:</b>“b”, <b>a:</b>“…b”, (<i>“?”</i>)')
+            for tag in ('<p>', '<p class="a">', '<br/>', '<H1>'):
+                ae(f'a{tag}"<i>b</i> c"', f'a{tag}“<i>b</i> c”')
+                ae(f'a{tag}"?" b', f'a{tag}“?” b')
+            ae('<td>a</td><td>"</td>', '<td>a</td><td>”</td>')
+            # Lone quotes ending a line
+            for tag in ('li', 'div', 'p'):
+                ae(f'<{tag}>a</{tag}><{tag}>"</{tag}>', f'<{tag}>a</{tag}><{tag}>”</{tag}>')
+            ae('<p>"a,<br/>"</p>', '<p>“a,<br/>”</p>')
+            # Opening quotes after a tag
+            for before in ('a.<span>', 'x—<i>', '“<i>', '<ul>', '<tr><td>', '<div>a</div>'):
+                ae(f'{before}"?" b', f'{before}“?” b')
+            ae('a.<span>"—b."</span>', 'a.<span>“—b.”</span>')
+            ae('a.<span>"-5"</span>', 'a.<span>“-5”</span>')
+            ae('<td>a</td><td>"—"</td>', '<td>a</td><td>“—”</td>')
+            ae("a:<i>'. . .'</i>", 'a:<i>‘…’</i>')
+            # Closing quotes and apostrophes at the start of a new element
+            ae('<i>a</i><span>", b</span><span>\'s</span>', '<i>a</i><span>”, b</span><span>’s</span>')
+            self.assertEqual(html.unescape(sp('<b>a:</b>"...b"', 'q')), '<b>a:</b>“...b”')
 
     tests = unittest.defaultTestLoader.loadTestsFromTestCase(TestSmartypantsAllAttributes)
     if return_tests:

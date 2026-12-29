@@ -43,6 +43,8 @@ class LRFOptions:
             except Exception:
                 return ''
 
+        from calibre.ebooks.metadata import authors_to_string
+
         m = oeb.metadata
         for x in ('left', 'top', 'right', 'bottom'):
             attr = 'margin_' + x
@@ -52,17 +54,20 @@ class LRFOptions:
         self.title = None
         self.author = self.publisher = _('Unknown')
         self.title_sort = self.author_sort = ''
+        authors = []
         for x in m.creator:
             if x.role == 'aut':
-                self.author = str(x)
+                authors.append(str(x))
                 fa = str(getattr(x, 'file_as', ''))
                 if fa:
                     self.author_sort = fa
+        if authors:
+            self.author = authors_to_string(authors)
         for x in m.title:
             if str(x.file_as):
                 self.title_sort = str(x.file_as)
         self.freetext = f2s(m.description)
-        self.category = f2s(m.subject)
+        self.category = ', '.join(map(str, m.subject))
         self.cover = None
         self.use_metadata_cover = True
         self.output = output

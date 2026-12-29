@@ -2,10 +2,12 @@
 # License: GPLv3 Copyright: 2010, Kovid Goyal <kovid@kovidgoyal.net>
 
 import copy
+import re
 import traceback
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from datetime import date
+from string import Formatter
 from typing import TYPE_CHECKING, TypedDict, cast
 
 from calibre import prints
@@ -131,6 +133,33 @@ def ck(typ: str) -> str:
 
 def cv(val: str) -> str:
     return val.strip().replace(',', '|')
+
+
+# Limits that prevent number formats from being used to exhaust memory
+MAX_NUMBER_FORMAT_LENGTH = 200
+MAX_NUMBER_FORMAT_WIDTH = 100
+
+
+def format_number(number_format: str, val: object, max_length: int = MAX_NUMBER_FORMAT_LENGTH, max_width: int = MAX_NUMBER_FORMAT_WIDTH) -> str:
+    """
+    Equivalent to number_format.format(val), except that the only replacement
+    fields allowed are {} and {0}, optionally with a format spec that has no
+    nested fields, val must be a number and the sizes of the format, widths and
+    precisions are limited. Number formats can come from untrusted sources and
+    str.format() would otherwise allow them to access arbitrary attributes and
+    items or to use up all memory. Raises ValueError for disallowed formats and
+    TypeError for other values.
+    """
+    if not isinstance(val, (int, float)):
+        raise TypeError('Only numbers can be formatted with a number format')
+    if len(number_format) > max_length:
+        raise ValueError('Number format is too long')
+    for literal_text, field_name, format_spec, conversion in Formatter().parse(number_format):
+        if field_name is not None and (field_name not in ('', '0') or '{' in (format_spec or '')):
+            raise ValueError(f'Unsupported replacement field in number format: {number_format!r}')
+        if any(int(x) > max_width for x in re.findall(r'\d+', format_spec or '')):
+            raise ValueError(f'Too large width or precision in number format: {number_format!r}')
+    return number_format.format(val)
 
 
 class Metadata:
@@ -875,7 +904,7 @@ class Metadata:
                 try:
                     fmt = cmeta['display'].get('number_format', None)
                     if fmt is not None:
-                        res = fmt.format(res)
+                        res = format_number(fmt, res)
                 except Exception:
                     pass
             return (name, str(res), orig_res, cmeta)

@@ -124,10 +124,14 @@ add_extra_css(def ():
 
 
 class Modal:
-    def __init__(self, create_func, on_close, show_close, onkeydown):
+    def __init__(self, create_func, on_close, show_close, onkeydown, close_on_backdrop_click):
         nonlocal modal_count
         self.create_func, self.on_close, self.show_close = create_func, on_close, show_close
         self.onkeydown = onkeydown
+        self.close_on_backdrop_click = close_on_backdrop_click
+        # Set while the dialog waits on something, such as a server request,
+        # so that a stray click outside it does not dismiss it
+        self.busy = False
         modal_count += 1
         self.id = modal_count
 
@@ -145,6 +149,24 @@ class ModalContainer:
             )
         )
         div.addEventListener('keydown', self.onkeydown.bind(self), {'passive': False})
+        # Track where a press started and ended so that dragging out of the
+        # dialog (for example while selecting text) or into it does not count
+        # as a backdrop click. The browser targets the click at the nearest
+        # common ancestor of the two, which is the backdrop in both cases.
+        self.pointer_down_on_backdrop = self.pointer_up_on_backdrop = False
+        div.addEventListener('pointerdown', def (ev):
+            self.pointer_down_on_backdrop = ev.target is div
+            self.pointer_up_on_backdrop = False
+        )
+        div.addEventListener('pointerup', def (ev):
+            self.pointer_up_on_backdrop = ev.target is div
+        )
+        div.addEventListener('pointercancel', def (ev):
+            # A press the browser took over, for scrolling for instance, does
+            # not produce a click, so do not let it linger
+            self.pointer_down_on_backdrop = self.pointer_up_on_backdrop = False
+        )
+        div.addEventListener('click', self.on_backdrop_click.bind(self))
         self.container = div
         document.body.appendChild(div)
 
@@ -187,18 +209,23 @@ class ModalContainer:
         self.modals = []
         self.current_modal = None
         self.previously_focused = None
-        self.hide = self.close_current_modal.bind(self)
+        # Dialogs often replace their content, for example with a please
+        # wait message once OK is pressed, which removes the focused control
+        # and leaves focus on the page behind, where key presses such as
+        # Escape and Tab no longer reach the dialog
+        self.content_observer = new window.MutationObserver(self.on_content_changed.bind(self))
+        self.content_observer.observe(div.firstChild.firstChild, {'childList': True, 'subtree': True})
 
     @property
     def modal_container(self):
         return self.container
 
-    def show_modal(self, create_func, on_close=None, show_close=True, onkeydown=None):
+    def show_modal(self, create_func, on_close=None, show_close=True, onkeydown=None, close_on_backdrop_click=True):
         if self.current_modal is None and not self.modals.length:
             # Remember where focus was so it can be restored when the last modal closes
             active = document.activeElement
             self.previously_focused = None if active is document.body else active
-        self.modals.push(Modal(create_func, on_close, show_close, onkeydown))
+        self.modals.push(Modal(create_func, on_close, show_close, onkeydown, close_on_backdrop_click))
         modal_id = self.modals[-1].id
         self.update()
         window.setTimeout(def ():
@@ -275,9 +302,17 @@ class ModalContainer:
             self.current_modal = self.modals.shift()
             c = self.modal_container
             try:
-                self.current_modal.create_func(c.firstChild.firstChild, self.hide)
+                # Give each modal its own content area and a close function
+                # bound to it, so that callbacks that run after it is gone,
+                # such as the completion of a server request, cannot clear
+                # or close whatever modal is showing by then
+                m = self.current_modal
+                content = E.div(data_modal_id=m.id + '')
+                c.firstChild.firstChild.appendChild(content)
+                m.create_func(content, self.close_modal.bind(self, m.id))
             except:
                 self.current_modal = None
+                clear(c.firstChild.firstChild)
                 raise
             self.label_dialog()
             if c.style.display is 'none':
@@ -294,6 +329,11 @@ class ModalContainer:
         else:
             self.update()
 
+    def on_content_changed(self, records):
+        active = document.activeElement
+        if self.current_modal is not None and self.container.isConnected and (not active or active is document.body):
+            self.dialog.focus()
+
     def restore_focus(self):
         prev, self.previously_focused = self.previously_focused, None
         active = document.activeElement
@@ -302,11 +342,32 @@ class ModalContainer:
         if prev and prev.isConnected and (not active or active is document.body or self.modal_container.contains(active)):
             prev.focus()
 
+    def close_modal(self, modal_id, event):
+        # Close the specified modal, if it is showing, as its close button would
+        if self.current_modal is not None and self.current_modal.id is modal_id:
+            self.close_current_modal(event)
+
+    def set_busy(self, modal_id, busy):
+        for m in [self.current_modal].concat(self.modals):
+            if m is not None and m.id is modal_id:
+                m.busy = bool(busy)
+                break
+
     def close_current_modal(self, event):
         if self.current_modal is not None:
             if self.current_modal.on_close is not None and self.current_modal.on_close(event) is True:
                 return
             self.clear_current_modal()
+
+    def on_backdrop_click(self, event):
+        on_backdrop = self.pointer_down_on_backdrop and self.pointer_up_on_backdrop
+        self.pointer_down_on_backdrop = self.pointer_up_on_backdrop = False
+        if event.target is not self.container or not on_backdrop:
+            return
+        m = self.current_modal
+        if m is not None and m.close_on_backdrop_click and m.show_close and not m.busy:
+            event.preventDefault(), event.stopPropagation()
+            self.close_current_modal(event)
 
     def close_all_modals(self):
         while self.current_modal is not None:
@@ -373,7 +434,7 @@ def create_simple_dialog(title, msg, details, icon, prefix, on_close=None, icon_
     show_modal(create_simple_dialog_markup.bind(None, title, msg, details, icon, prefix, icon_color), on_close=on_close)
 
 
-def create_custom_dialog(title, content_generator_func, on_close=None, onkeydown=None):
+def create_custom_dialog(title, content_generator_func, on_close=None, onkeydown=None, close_on_backdrop_click=True):
     def create_func(parent, close_modal):
         content_div = E.div()
         parent.appendChild(
@@ -383,7 +444,7 @@ def create_custom_dialog(title, content_generator_func, on_close=None, onkeydown
                 E.div(content_div, class_=SEPARATOR_CLASS, style='min-width:0'),
         ))
         content_generator_func(content_div, close_modal)
-    show_modal(create_func, on_close=on_close, onkeydown=onkeydown)
+    show_modal(create_func, on_close=on_close, onkeydown=onkeydown, close_on_backdrop_click=close_on_backdrop_click)
 
 
 def get_text_dialog(title, callback, initial_text=None, msg=None, rows=12):
@@ -419,7 +480,8 @@ def get_text_dialog(title, callback, initial_text=None, msg=None, rows=12):
             window.setTimeout(def (): parent.querySelector('textarea').focus();, 10)
         ,
         on_close = keyaction.bind(None, False, None),
-        onkeydown = on_keydown
+        onkeydown = on_keydown,
+        close_on_backdrop_click = False,
     )
 
 
@@ -497,6 +559,8 @@ def create_progress_dialog(msg, on_close):
         parent.appendChild(E.div(style='text-align: center; max-width:100%; min-width:0; box-sizing:border-box', pbar, msg_div))
     show_close = on_close is not None
     modal_id = show_modal(create_func, on_close, show_close)
+    # Clicking outside a progress dialog must not abort what it is waiting for
+    modal_container.set_busy(modal_id, True)
     return {
         'close': def (): modal_container.hide_modal(modal_id);,
         'update_progress': def (amount, total): pbar.max, pbar.value = total, amount;,
@@ -554,8 +618,18 @@ def is_modal_visible():
     return bool(modal_container and modal_container.current_modal and modal_container.container.isConnected)
 
 
-def show_modal(create_func, on_close=None, show_close=True, onkeydown=None):
-    return modal_container.show_modal(create_func, on_close, show_close, onkeydown)
+def show_modal(create_func, on_close=None, show_close=True, onkeydown=None, close_on_backdrop_click=True):
+    return modal_container.show_modal(create_func, on_close, show_close, onkeydown, close_on_backdrop_click)
+
+
+def set_modal_busy(element, busy=True):
+    # Mark the modal containing element, typically the parent passed to the
+    # function that creates its content, as waiting on something, so that
+    # clicking outside it does not close it. Does nothing if the modal has
+    # already been closed.
+    holder = element.closest('[data-modal-id]')
+    if holder and modal_container:
+        modal_container.set_busy(int(holder.dataset.modalId), busy)
 
 
 def close_all_modals():

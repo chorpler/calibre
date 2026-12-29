@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2013, Kovid Goyal <kovid at kovidgoyal.net>
 
+from copy import deepcopy
 from itertools import count
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -24,6 +25,14 @@ class TocItem(NamedTuple):
     text: str
     anchor: str
     indent: float
+
+
+def without_ruby_text(elem: HtmlElement) -> HtmlElement:
+    "A copy of elem without the ruby text, so that it does not show up in the ToC"
+    ans = deepcopy(elem)
+    for rt in ans.xpath('.//rt'):
+        rt.drop_tree()
+    return ans
 
 
 def from_headings(body: HtmlElement, log: Log, namespace: DOCXNamespace, num_levels: int = 3) -> TOC | None:
@@ -55,7 +64,7 @@ def from_headings(body: HtmlElement, log: Log, namespace: DOCXNamespace, num_lev
             parent = level_prev[plvl]
         lvl = plvl + 1
         elem_id = ensure_id(item)
-        text = elem_to_toc_text(item)
+        text = elem_to_toc_text(without_ruby_text(item))
         toc = parent.add_item('index.html', elem_id, text)
         level_prev[lvl] = toc
         for i in range(lvl + 1, num_levels + 1):
@@ -103,7 +112,7 @@ def link_to_txt(a: HtmlElement, styles: Styles, object_map: Mapping[HtmlElement,
                 if rs.css.get('display', None) == 'none':
                     a.remove(child)
 
-    return tostring(a, method='text', with_tail=False, encoding='unicode').strip()
+    return tostring(without_ruby_text(a), method='text', with_tail=False, encoding='unicode').strip()
 
 
 def from_toc(
@@ -118,7 +127,7 @@ def from_toc(
     toc_level = None
     level = 0
     toc: list[TocItem] = []
-    for tag in XPath('//*[(@w:fldCharType and name()="w:fldChar") or name()="w:hyperlink" or name()="w:instrText"]')(docx):
+    for tag in XPath('//*[self::w:fldChar[@w:fldCharType] or self::w:hyperlink or self::w:instrText]')(docx):
         n = tag.tag.rpartition('}')[-1]
         if n == 'fldChar':
             t = get(tag, 'w:fldCharType')
@@ -139,8 +148,9 @@ def from_toc(
                 p = ancestor(tag, 'w:p')
                 if txt and href and p is not None:
                     ps = styles.resolve_paragraph(p)
+                    indent = ps.margin_right if ps.bidi is True else ps.margin_left
                     try:
-                        ml = float(ps.margin_left[:-2])  # ty: ignore[not-subscriptable]  # TypeError is handled below
+                        ml = float(indent[:-2])  # ty: ignore[not-subscriptable]  # TypeError is handled below
                     except TypeError, ValueError, AttributeError:
                         ml = 0
                     if ps.text_align in {'center', 'right'}:

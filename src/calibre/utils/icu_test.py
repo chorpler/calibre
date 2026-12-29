@@ -109,6 +109,55 @@ class TestICU(unittest.TestCase):
             self.ae(icu.capitalize(x), x[0].upper() + x[1:].lower())
             self.ae(icu.swapcase(x), x.swapcase())
 
+        # Georgian has upper case letters that are used only in all caps text,
+        # they must not be used to capitalize words
+        x = '"თბილისი" ქუთაისი-ფოთი'
+        for y in (x, icu.upper(x)):
+            self.ae(icu.capitalize(y), x)
+            self.ae(titlecase(y), x)
+        # Repair text in which only the first letters are upper case
+        y = 'Თბილისი-Ქუთაისი'
+        self.ae(icu.capitalize(y), 'თბილისი-ქუთაისი')
+        self.ae(titlecase(y), 'თბილისი-ქუთაისი')
+        # All caps words in otherwise mixed case text are preserved
+        self.ae(titlecase('a ᲗᲑ'), 'A ᲗᲑ')
+
+        # Other characters whose title case differs from their upper case
+        for x, y in {'ǆa': 'ǅa', 'ﬁsh': 'Fish', 'éa': 'Éa'}.items():
+            self.ae(icu.capitalize(x), y)
+            self.ae(titlecase(x), y)
+
+        # The rest of the string is lower cased with the whole string as context,
+        # which decides which form of the Greek final sigma to use
+        for x, y in {'ΩΣ': 'Ως', 'ΑΣ': 'Ας', 'ΟΔΟΣ': 'Οδος', 'ΩΣ ΩΣ': 'Ως ως', '(Σ)': '(σ)', 'Σ': 'Σ', 'ΣΑ': 'Σα'}.items():
+            self.ae(icu.capitalize(x), y)
+
+        # Characters outside the BMP, expanding case mappings and non strings
+        class Str(str):
+            pass
+
+        for x, y in {'': '', '𐐨𐐀': '𐐀𐐨', 'İİİ': 'İi̇i̇', Str('aB'): 'Ab'}.items():
+            self.ae(icu.capitalize(x), y)
+        for x in (None, 1, b'ab'):
+            self.assertIs(icu.capitalize(x), x)  # ty: ignore[invalid-argument-type]
+
+        # The title case of a letter depends on the locale
+        try:
+            for locale, y in (('tr', 'İi'), ('en', 'Ii'), ('el', 'Ii')):
+                icu.change_locale(locale)
+                self.ae(icu.capitalize('ii'), y)
+                self.ae(icu.capitalize('άa'), 'Άa')
+            # The dot of a decomposed İ must not be lost
+            for locale, y in (('tr', 'İi'), ('az', 'İi'), ('en', 'I\u0307i')):
+                icu.change_locale(locale)
+                self.ae(icu.capitalize('I\u0307I\u0307' if locale != 'en' else 'I\u0307I'), y)
+            # In Dutch ij is a single letter
+            for locale, y in (('nl', 'IJs'), ('en', 'Ijs')):
+                icu.change_locale(locale)
+                self.ae(icu.capitalize('ijS'), y)
+        finally:
+            icu.change_locale('en')
+
     def test_find(self) -> None:
         "Test searching for substrings"
         self.ae((1, 1), icu.find(b'a', b'1ab'))

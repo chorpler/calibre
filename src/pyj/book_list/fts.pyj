@@ -8,7 +8,10 @@ from gettext import gettext as _, ngettext
 from ajax import ajax, ajax_send
 from book_list.cover_grid import THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH
 from book_list.globals import get_current_query, get_session_data
-from book_list.library_data import current_library_id, download_url, library_name, set_fts_enabled
+from book_list.library_data import (
+    current_library_id, download_url, library_data, library_data_loaded_for_current_library, library_name,
+    on_library_data_loaded, set_fts_enabled
+)
 from book_list.router import home, open_book_url, push_state
 from book_list.top_bar import create_top_bar
 from book_list.ui import panel_is_shown, query_as_href, set_panel_handler
@@ -16,7 +19,7 @@ from book_list.views import create_image
 from complete import create_search_bar
 from dom import add_extra_css, clear, create_live_region, set_css, set_live_region_text, svgicon
 from modals import create_custom_dialog, error_dialog, info_dialog, is_modal_visible, question_dialog
-from widgets import create_spinner
+from widgets import create_select, create_spinner
 
 overall_container_id = ''
 current_fts_query = {}
@@ -35,6 +38,17 @@ add_extra_css(def ():
     # The cover button must look exactly like a bare cover image
     style += '.fts-result-cover { display: block; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer }\n'
     style += '.fts-result-cover:focus-visible { outline: 2px solid var(--calibre-color-link-foreground); outline-offset: 2px }\n'
+    # Each snippet is a button that must look like a line of plain text
+    style += '.fts-snippet { display: block; width: 100%; margin: 0; padding: 0.25ex 0.5ex; border: 0; border-radius: 4px; background: none;'
+    style += ' color: inherit; font: inherit; text-align: start; cursor: pointer }\n'
+    style += '.fts-snippet + .fts-snippet { margin-top: 0.75ex }\n'
+    style += '@media (hover: hover) { .fts-snippet:hover { background: var(--calibre-color-faint-background) } }\n'
+    # Limit each snippet to two lines, so that they are all visible and easy to tell apart
+    style += '.fts-snippet-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere }\n'
+    # Narrow screens have less room for the cover and need more lines for a snippet
+    style += '.fts-result-cover-column { flex-shrink: 0; width: 12ex; margin-right: 1ex }\n'
+    style += '@media (max-width: 600px) { .fts-result-cover-column { width: 8ex } .fts-snippet-text { -webkit-line-clamp: 3 } }\n'
+    style += '.fts-snippet:focus-visible { outline: 2px solid var(--calibre-color-link-foreground); outline-offset: -2px }\n'
     return style
 )
 
@@ -117,6 +131,10 @@ def on_initial_fts_fetched(query, container_id, end_type, xhr, ev):
         if xhr.status is 428:
             clear_to_message(_('Full text searching disabled'))
             return report_fts_not_enabled()
+        if xhr.status is 400 and query.sort is not 'relevance':
+            # The saved sort field cannot be used, for example, because it is
+            # a custom column that has since been deleted
+            return set_sort('relevance', 'desc')
         clear_to_message(_('Search failed'))
         return error_dialog(_('Failed to search'), _('The search failed. Click "Show details" for more information.'), xhr.error_html)
     try:
@@ -133,18 +151,111 @@ def on_initial_fts_fetched(query, container_id, end_type, xhr, ev):
 def execute_search_interactive():
     nonlocal current_fts_query
     query = component('query').querySelector('input').value
-    if not query or query.length < 1:
-        error_dialog(_('No search query specified'), _('A search word/phrase must be specified before attempting to search'))
-        clear_to_help()
-        return
     q = get_current_query()
-    q.fts_panel = 'search'
-    q.fts_query = query
+    # Save the other controls even when there is nothing to search for, as the
+    # panel is re-built from the URL
     q.fts_use_stemming = 'y' if component('related_words').checked else 'n'
     if q.restricted is 'y':
         q.restriction = component('restrict').querySelector('input').value
+    if not query:
+        # Happens when the search box is cleared with its clear button, which
+        # triggers a search, so treat it as clearing the search, like the
+        # desktop app does
+        v'delete q.fts_query'
+        push_state(q, replace=True)
+        return
+    q.fts_panel = 'search'
+    q.fts_query = query
     current_fts_query = {}
     push_state(q, replace=True)
+
+
+def current_sort():
+    # Returns the sort field and order, the field is relevance when the
+    # results are not sorted on a field
+    val = get_session_data().get_library_option(current_library_id(), 'fts_sort') or 'relevance'
+    field = val.partition('.')[0] or 'relevance'
+    order = val.partition('.')[2]
+    return field, 'asc' if order is 'asc' else 'desc'
+
+
+def set_sort(field, order):
+    val = 'relevance' if field is 'relevance' else field + '.' + order
+    sd = get_session_data()
+    sd.set_library_option(current_library_id(), 'fts_sort', val)
+    if field is not 'relevance':
+        # Shared with the book list, used when a field is chosen again
+        so = Object.assign({}, sd.get('last_sort_order'))
+        so[field] = order
+        sd.set('last_sort_order', so)
+    update_sort_controls()
+    # Not apply_search_panel_state() as that would discard anything typed but
+    # not yet searched for
+    if get_current_query().fts_query:
+        update_results()
+
+
+def sort_field_changed():
+    field = component('sort_field').value
+    order = current_sort()[1]
+    if field is not current_sort()[0] and field is not 'relevance':
+        order = (get_session_data().get('last_sort_order') or {})[field] or 'asc'
+    set_sort(field, order)
+
+
+def reverse_sort_order():
+    field, order = current_sort()
+    set_sort(field, 'desc' if order is 'asc' else 'asc')
+
+
+def update_sort_controls():
+    select, reverse = component('sort_field'), component('sort_reverse')
+    if not select:
+        return
+    field, order = current_sort()
+    clear(select)
+    select.appendChild(E.option(_('Relevance'), value='relevance'))
+    # The sortable fields are those the book list offers. They are not known
+    # until the library data has loaded, keep showing the saved field until then.
+    fields = library_data.sortable_fields if library_data_loaded_for_current_library() else []
+    found = field is 'relevance'
+    for key, name in fields:
+        select.appendChild(E.option(name, value=key))
+        if key is field:
+            found = True
+    if not found:
+        select.appendChild(E.option(field, value=field))
+    select.value = field
+    clear(reverse)
+    reverse.appendChild(svgicon('sort-amount-asc' if order is 'asc' else 'sort-amount-desc'))
+    label = _('Sorted in ascending order, click to reverse') if order is 'asc' else _('Sorted in descending order, click to reverse')
+    reverse.setAttribute('aria-label', label)
+    reverse.title = label
+    reverse.style.visibility = 'hidden' if field is 'relevance' else 'visible'
+
+
+def build_sort_controls():
+    wrapper, select = create_select('', 'relevance', {})
+    select.dataset.component = 'sort_field'
+    select.addEventListener('change', sort_field_changed)
+    # Truncate long field names rather than overflowing on narrow screens
+    set_css(wrapper, flex_shrink='1', min_width='0')
+    set_css(select, max_width='100%', text_overflow='ellipsis')
+    ans = E.div(
+        style='display: flex; align-items: center; margin-left: auto; max-width: 100%; min-width: 0',
+        E.label(E.span(_('Sort by:'), style='white-space: nowrap; margin-right: 0.5em'), wrapper,
+                style='display: flex; align-items: center; min-width: 0'),
+        E.button(type='button', data_component='sort_reverse', class_='simple-link',
+                 style=('min-width: 2.5em; min-height: 2.5em; flex-shrink: 0; margin-left: 0.25em; padding: 0;'
+                        ' background: none; border: 0; color: inherit; cursor: pointer'),
+                 onclick=reverse_sort_order),
+    )
+    if not library_data_loaded_for_current_library():
+        on_library_data_loaded(def (ok):
+            if ok and ans.isConnected:
+                update_sort_controls()
+        )
+    return ans
 
 
 def build_search_page():
@@ -175,7 +286,10 @@ def build_search_page():
             ' example, in the English language: {0} matches {1} and {2} as well').format(
             'correction', 'correcting', 'corrected')
     )
-    container.appendChild(E.div(style='padding-top: 1ex;', related_words))
+    container.appendChild(E.div(
+        style='padding-top: 1ex; display: flex; flex-wrap: wrap; align-items: center; column-gap: 1em; row-gap: 1ex',
+        related_words, build_sort_controls()))
+    update_sort_controls()
 
     restrict_bar = create_search_bar(
         execute_search_interactive,
@@ -273,17 +387,30 @@ def clear_to_help():
     a.classList.add('blue-link')
 
 
-def apply_search_panel_state():
-    nonlocal current_fts_query
+def search_from_url():
     q = get_current_query()
     ftsq = {
         'query': q.fts_query or '', 'use_stemming': q.fts_use_stemming or 'y',
         'restriction': q.restriction if q.restricted is 'y' else '', 'vl': q.vl or ''}
+    ftsq.sort, ftsq.sort_order = current_sort()
+    return ftsq
+
+
+def apply_search_panel_state():
+    q = get_current_query()
+    ftsq = search_from_url()
     component('query').querySelector('input').value = ftsq.query
     component('related_words').checked = ftsq.use_stemming is 'y'
     r = component('restrict')
     r.parentNode.style.display = 'flex' if ftsq.restriction is not '' else 'none'
     r.querySelector('input').value = q.restriction or ''
+    update_results()
+
+
+def update_results():
+    # Show the results of the search in the URL, performing it if needed
+    nonlocal current_fts_query
+    ftsq = search_from_url()
     if not ftsq.query:
         abort_current_search()
         current_fts_query = {}
@@ -291,20 +418,24 @@ def apply_search_panel_state():
         return
     if (not current_fts_query.results or (current_fts_query.library_id or '') is not (current_library_id() or '')
             or current_fts_query.query is not ftsq.query or current_fts_query.use_stemming is not ftsq.use_stemming
-            or current_fts_query.restriction is not ftsq.restriction or current_fts_query.vl is not ftsq.vl):
+            or current_fts_query.restriction is not ftsq.restriction or current_fts_query.vl is not ftsq.vl
+            or current_fts_query.sort is not ftsq.sort or current_fts_query.sort_order is not ftsq.sort_order):
         make_new_fts_query(ftsq)
         clear_to_waiting_for_results(_('Searching for {}, please wait…').format(ftsq.query))
         return
     show_initial_results()
 
 
-def open_format(book_id, fmt):
+def open_format(book_id, fmt, snippet_index=None):
     snippets = current_fts_query.results?.snippets
     if snippets:
         snippets = snippets[book_id]
     text = ''
     if snippets and fmt is not 'PDF':
-        for s in snippets:
+        # Open at the chosen snippet if it is in this format, otherwise at the
+        # first snippet that is
+        chosen = snippets[snippet_index] if snippet_index is not None else None
+        for s in ([chosen] if chosen else []).concat(snippets):
             if s.formats.indexOf(fmt) > -1:
                 text = s.text
                 break
@@ -393,7 +524,10 @@ def restore_result_focus(button, container_id):
 
 def book_result_tile_clicked(ev):
     result_tile = ev.currentTarget
-    button = result_tile.querySelector('.fts-result-cover')
+    # A click on a snippet opens the book at that snippet, one elsewhere at the first one
+    snippet = ev.target.closest('.fts-snippet')
+    snippet_index = int(snippet.dataset.snippetIndex) if snippet else None
+    button = snippet or result_tile.querySelector('.fts-result-cover')
     container_id = overall_container_id
 
     def on_close():
@@ -410,7 +544,7 @@ def book_result_tile_clicked(ev):
             style='display: flex; flex-wrap: wrap; margin-top: 1ex'
         )
         def open_format_and_close(book_id, fmt):
-            open_format(book_id, fmt)
+            open_format(book_id, fmt, snippet_index)
             close_modal()
         def reindex(book_id):
             close_modal()
@@ -435,10 +569,10 @@ def book_result_tile_clicked(ev):
 
 
 def book_result_tile(book_id, title, authors):
-    tile_height, img_max_width = '16ex', '12ex'
+    tile_height = '16ex'
     img = create_image(book_id, THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT, def (): pass;)
     img.style.maxHeight = tile_height
-    img.style.maxWidth = img_max_width
+    img.style.maxWidth = '100%'
     tooltip = (title) + ' ' + _('by') + ' ' + (authors)
     # The cover is decorative, the button wrapping it is labelled with the title
     img.alt = ''
@@ -446,13 +580,14 @@ def book_result_tile(book_id, title, authors):
         onclick=book_result_tile_clicked,
         title=tooltip,
         data_book_id=book_id + '', data_snippets_needed='1',
-        style=f'cursor: pointer; margin-bottom: 1ex; display:flex; height: {tile_height}; max-height: {tile_height}; width: 100%; align-items: stretch',
+        # The result grows to fit its snippets, so that they never need to be scrolled
+        style=f'cursor: pointer; margin-bottom: 1ex; display:flex; min-height: {tile_height}; width: 100%; align-items: stretch',
         E.div(
-            style=f'margin-right: 1ex; width: {img_max_width}',
+            class_='fts-result-cover-column',
             E.button(img, type='button', class_='fts-result-cover', aria_label=tooltip, aria_haspopup='dialog'),
         ),
         E.div(
-            style=f'display:flex; flex-direction: column; height: 100%; overflow-y: auto',
+            style='display:flex; flex-direction: column; flex-grow: 1; min-width: 0',
             E.div(E.span(style='font-size: small; font-style: normal; font-weight: 600; opacity: 0.5;', _('loading'), '…'), class_='snippets_container'),
         )
     )
@@ -497,6 +632,27 @@ def render_text(parent, text):
             in_highlighted = True
 
 
+# Enough context to read, while keeping the match on the first two lines of a narrow screen
+MAX_CHARS_BEFORE_MATCH = 30
+
+
+def trim_leading_context(text):
+    # The end of a snippet is clipped, so the match must be near its start
+    idx = text.indexOf('\x1c')
+    before = text[:idx].replace(/\s+/g, ' ')
+    if idx < 0 or before.length <= MAX_CHARS_BEFORE_MATCH:
+        return text
+    start = before.length - MAX_CHARS_BEFORE_MATCH
+    # The space can be just before start, when start is already at a word
+    space = before.indexOf(' ', start - 1)
+    if -1 < space < before.length - 1:
+        # Start at a word
+        start = space + 1
+    elif 0xdc00 <= before.charCodeAt(start) <= 0xdfff:
+        start += 1  # do not split a surrogate pair
+    return '…' + before[start:] + text[idx:]
+
+
 def show_snippets(snippets):
     container = component('results')
     for book_id in Object.keys(snippets):
@@ -505,15 +661,18 @@ def show_snippets(snippets):
             v'delete c.dataset.snippetsNeeded'
             s = c.querySelector('.snippets_container')
             clear(s)
-            for x in snippets[book_id]:
+            for i, x in enumerate(snippets[book_id]):
                 f = ' '.join(x.formats)
-                e = E.div(E.code(
-                    style='border: var(--calibre-border-style-strong); border-radius: 6px; padding: 0 4px; font-size: smaller',
-                    data_formats=f, f)
+                text = E.span(
+                    class_='fts-snippet-text',
+                    E.code(
+                        style='border: var(--calibre-border-style-strong); border-radius: 6px; padding: 0 4px; font-size: smaller',
+                        data_formats=f, f),
+                    ' '
                 )
-                e.appendChild(E.span(' '))
-                render_text(e, x.text)
-                s.appendChild(e)
+                render_text(text, trim_leading_context(x.text))
+                s.appendChild(E.button(
+                    text, type='button', class_='fts-snippet', data_snippet_index=str(i), aria_haspopup='dialog'))
 
 
 def fetch_snippets():
@@ -532,6 +691,8 @@ def fetch_snippets():
     q = {}
     Object.assign(q, current_fts_query)
     q.results = v'undefined'
+    # There is room in each result for a few snippets
+    q.snippets_per_format = '3'
     xhr = ajax(f'fts/snippets/{ids}', on_snippets_fetched.bind(None, current_fts_query, overall_container_id), query=q, bypass_cache=True)
     xhr.send()
 

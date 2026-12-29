@@ -37,7 +37,7 @@ from qt.core import (
 from calibre import fit_image
 from calibre.db.constants import RESOURCE_URL_SCHEME
 from calibre.db.listeners import EventType
-from calibre.gui2 import BOOK_DETAILS_DISPLAY_DEBOUNCE_DELAY, NO_URL_FORMATTING, gprefs, qapplication_or_fail
+from calibre.gui2 import BOOK_DETAILS_DISPLAY_DEBOUNCE_DELAY, NO_URL_FORMATTING, error_dialog, gprefs, qapplication_or_fail
 from calibre.gui2.book_details import DropMixin, create_open_cover_with_menu, details_context_menu_event, render_html, resolved_css, set_html
 from calibre.gui2.text_find_bar import TextFindBar
 from calibre.gui2.ui import get_gui
@@ -67,8 +67,11 @@ class Cover(CoverView):
     resize_requested = pyqtSignal(object)
     size_hint_callback: Callable[[QSize], QSize] = lambda x: x
 
-    def __init__(self, parent: QWidget | None, show_size: bool = False) -> None:
+    def __init__(self, parent: QWidget | None, show_size: bool = False, read_only: bool = False) -> None:
         CoverView.__init__(self, parent, show_size=show_size)
+        self.read_only = read_only
+        if read_only:
+            self.setAcceptDrops(False)
 
     def resizeEvent(self, event: QResizeEvent | None) -> None:
         super().resizeEvent(event)
@@ -82,6 +85,12 @@ class Cover(CoverView):
 
     def build_context_menu(self) -> QMenu:
         ans = CoverView.build_context_menu(self)
+        if self.read_only:
+            # Only copying the cover is possible
+            for action in ans.actions():
+                if action.text() != _('Copy cover'):
+                    ans.removeAction(action)
+            return ans
         create_open_cover_with_menu(self, ans)
         download = ans.addAction(QIcon.ic('download-metadata.png'), _('Download cover from internet'))
         assert download is not None
@@ -255,15 +264,18 @@ class BookInfo(QDialog, DropMixin):
         self._l = l = QVBoxLayout(self)
         self.setLayout(l)
         l.addWidget(self.splitter)
-        self.setAcceptDrops(True)
+        # Dropped files are added to the current library
+        self.setAcceptDrops(library_path is None)
 
-        self.cover = Cover(self, show_size=gprefs['bd_overlay_cover_size'])
+        # A book from another library cannot be changed
+        self.cover = Cover(self, show_size=gprefs['bd_overlay_cover_size'], read_only=library_path is not None)
         self.cover.copy_to_clipboard_requested.connect(self.copy_cover_to_clipboard)
-        self.cover.download_cover.connect(self.download_cover)
         self.cover.resize_requested.connect(self.cover_view_resized)
-        self.cover.cover_changed.connect(self.cover_changed)
-        self.cover.open_with_requested.connect(self.open_with)
-        self.cover.choose_open_with_requested.connect(self.choose_open_with)
+        if library_path is None:
+            self.cover.download_cover.connect(self.download_cover)
+            self.cover.cover_changed.connect(self.cover_changed)
+            self.cover.open_with_requested.connect(self.open_with)
+            self.cover.choose_open_with_requested.connect(self.choose_open_with)
         self.cover_pixmap = None
         self.cover.size_hint_callback = self.details_size_hint
         self.splitter.addWidget(self.cover)
@@ -314,6 +326,7 @@ class BookInfo(QDialog, DropMixin):
 
         self.path_to_book = None
         self.current_row = None
+        self.book_id: int | None = None
         self.slave_connected = False
         self.slave_debounce_timer = t = QTimer(self)
         t.setInterval(BOOK_DETAILS_DISPLAY_DEBOUNCE_DELAY)
@@ -344,15 +357,7 @@ class BookInfo(QDialog, DropMixin):
                 self.slave_connected = True
                 self.view.model().new_bookdisplay_data.connect(self.slave)
             if book_id:
-                db = get_gui(fail_if_absent=True).current_db
-                dbn = db.new_api
-                mi = dbn.get_metadata(book_id, get_cover=False)
-                mi.set('cover_data', [None, dbn.cover(book_id, as_image=True)])  # a QImage for display
-                mi.path = dbn.get_book_path(book_id, sep='/')
-                mi.format_files = dbn.format_files(book_id)
-                mi.marked = db.data.get_marked(book_id)
-                mi.field_metadata = db.field_metadata
-                self.refresh(row, mi)
+                self.refresh(row, self.metadata_for_book(book_id))
             else:
                 self.refresh(row)
 
@@ -386,21 +391,48 @@ class BookInfo(QDialog, DropMixin):
     def do_update_book_details_debounce(self) -> None:
         self.update_debounce_timer.start()
 
+    def metadata_for_book(self, book_id: int) -> Metadata:
+        db = get_gui(fail_if_absent=True).current_db
+        dbn = db.new_api
+        mi = dbn.get_metadata(book_id, get_cover=False)
+        mi.set('cover_data', [None, dbn.cover(book_id, as_image=True)])  # a QImage for display
+        mi.path = dbn.get_book_path(book_id, sep='/')
+        mi.format_files = dbn.format_files(book_id)
+        mi.marked = db.data.get_marked(book_id)
+        mi.field_metadata = db.field_metadata
+        return mi
+
+    def shown_book_id(self) -> int | None:
+        # Row numbers change when the book list is sorted or searched, so
+        # always identify the book by its id
+        if self.view is None or self.book_id is None:
+            return None
+        db = get_gui(fail_if_absent=True).current_db
+        return self.book_id if db.new_api.has_id(self.book_id) else None
+
     def do_update_book_details(self) -> None:
-        if self.current_row is not None:
-            view = self.view
-            assert view is not None
-            mi = view.model().get_book_display_info(self.current_row)
-            if mi is not None:
-                self.refresh(self.current_row, mi=mi)
+        book_id = self.shown_book_id()
+        if book_id is None:
+            return
+        view = self.view
+        assert view is not None
+        row = get_gui(fail_if_absent=True).current_db.data.safe_id_to_index(book_id)
+        if row < 0:
+            # Not in the book list, because of a search, for example
+            assert self.current_row is not None
+            self.refresh(self.current_row, self.metadata_for_book(book_id))
+        else:
+            self.refresh(row, view.model().get_book_display_info(row))
 
     def on_files_dropped(self, event: QDropEvent | None, paths: list[str]) -> None:
-        gui = get_gui(fail_if_absent=True)
-        gui.iactions['Add Books'].files_dropped_on_book(event, paths)
+        if self.book_id is not None:
+            gui = get_gui(fail_if_absent=True)
+            gui.iactions['Add Books'].files_dropped_on_book(event, paths, cid=self.book_id)
 
-    def on_remote_file_dropped(self, event: str, url: str) -> None:
-        gui = get_gui(fail_if_absent=True)
-        gui.iactions['Add Books'].remote_file_dropped_on_book(event, url)
+    def on_remote_file_dropped(self, url: str, fname: str) -> None:
+        if self.book_id is not None:
+            gui = get_gui(fail_if_absent=True)
+            gui.iactions['Add Books'].remote_file_dropped_on_book(url, fname, cid=self.book_id)
 
     def geometry_string(self, txt: str) -> str:
         if self.dialog_number is None or self.dialog_number == DialogNumbers.Slaved:
@@ -419,30 +451,27 @@ class BookInfo(QDialog, DropMixin):
             return QSize(800, 600)
 
     def view_book(self) -> None:
-        if self.current_row is not None:
-            view = self.view
-            assert view is not None
-            book_id = view.model().id(self.current_row)
+        book_id = self.shown_book_id()
+        if book_id is not None:
             get_gui(fail_if_absent=True).iactions['View']._view_calibre_books((book_id,))
 
     def edit_metadata(self) -> None:
-        if self.current_row is not None:
-            view = self.view
-            assert view is not None
-            book_id = view.model().id(self.current_row)
-            em = get_gui(fail_if_absent=True).iactions['Edit Metadata']
-            with em.different_parent(self):
-                em.edit_metadata_for([self.current_row], [book_id], bulk=False)
+        book_id = self.shown_book_id()
+        if book_id is None:
+            return
+        gui = get_gui(fail_if_absent=True)
+        row = gui.current_db.data.safe_id_to_index(book_id)
+        if row < 0:
+            error_dialog(self, _('Cannot edit metadata'), _('This book is not in the book list currently. Clear any searches and try again.'), show=True)
+            return
+        em = gui.iactions['Edit Metadata']
+        with em.different_parent(self):
+            em.edit_metadata_for([row], [book_id], bulk=False)
 
     def configure(self) -> None:
         d = Configure(get_gui(fail_if_absent=True).current_db, self)
         if d.exec() == QDialog.DialogCode.Accepted:
-            if self.current_row is not None:
-                view = self.view
-                assert view is not None
-                mi = view.model().get_book_display_info(self.current_row)
-                if mi is not None:
-                    self.refresh(self.current_row, mi=mi)
+            self.do_update_book_details()
 
     def on_link_clicked(self, qurl: QUrl) -> None:
         link = str(qurl.toString(NO_URL_FORMATTING))
@@ -468,11 +497,11 @@ class BookInfo(QDialog, DropMixin):
     def cover_changed(self, data: bytes | QPixmap) -> None:
         view = self.view
         assert view is not None
-        if self.current_row is not None:
-            id_ = view.model().id(self.current_row)
+        book_id = self.shown_book_id()
+        if book_id is not None:
             db = view.model().db
             assert db is not None
-            db.set_cover(id_, data)
+            db.set_cover(book_id, data)
         gui = self.gui
         assert gui is not None
         gui.refresh_cover_browser()
@@ -493,6 +522,10 @@ class BookInfo(QDialog, DropMixin):
     def slave(self, mi: Metadata) -> None:
         self._mi_for_debounce = mi
         self.slave_debounce_timer.start()  # start() will automatically reset the timer if it was already running
+
+    def library_about_to_change(self) -> None:
+        self.slave_debounce_timer.stop()
+        self.book_id = None
 
     def _debounce_refresh(self) -> None:
         mi, self._mi_for_debounce = self._mi_for_debounce, None
@@ -549,10 +582,8 @@ class BookInfo(QDialog, DropMixin):
     def download_cover(self) -> None:
         from calibre.gui2.book_details import download_cover
 
-        if self.current_row is not None:
-            view = self.view
-            assert view is not None
-            book_id = view.model().id(self.current_row)
+        book_id = self.shown_book_id()
+        if book_id is not None:
             if pmap := download_cover(self, book_id, self.cover_pixmap):
                 self.cover_changed(pmap)
 
@@ -577,14 +608,17 @@ class BookInfo(QDialog, DropMixin):
             row = row.row()
         if row == self.current_row and mi is None:
             return
-        view = self.view
-        assert view is not None
-        mi = view.model().get_book_display_info(row) if mi is None else mi
+        if mi is None:
+            view = self.view
+            assert view is not None
+            mi = view.model().get_book_display_info(row)
         if mi is None:
             # Indicates books was deleted from library, or row numbers have
             # changed
             return
         if self.dialog_number == DialogNumbers.Slaved:
+            view = self.view
+            assert view is not None
             self.previous_button.setEnabled(row != 0)
             self.next_button.setEnabled(row != view.model().rowCount(QModelIndex()) - 1)
             self.setWindowTitle(mi.title + ' ' + _('(the current book)'))
@@ -593,6 +627,7 @@ class BookInfo(QDialog, DropMixin):
         else:
             self.setWindowTitle(mi.title + ' ' + _('(will not change)'))
         self.current_row = row
+        self.book_id = mi.id
         self.cover_pixmap = QPixmap.fromImage(cast('QImage', mi.cover_data[1]))
         self.path_to_book = getattr(mi, 'path', None)
         try:
@@ -607,11 +642,9 @@ class BookInfo(QDialog, DropMixin):
         self.update_cover_tooltip()
 
     def open_with(self, entry: Entry) -> None:
-        view = self.view
-        assert view is not None
-        assert self.current_row is not None
-        id_ = view.model().id(self.current_row)
-        self.open_cover_with.emit(id_, entry)
+        book_id = self.shown_book_id()
+        if book_id is not None:
+            self.open_cover_with.emit(book_id, entry)
 
     def choose_open_with(self) -> None:
         from calibre.gui2.open_with import choose_program

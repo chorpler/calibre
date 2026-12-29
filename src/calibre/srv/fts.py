@@ -5,6 +5,7 @@ import json as stdlib_json
 import re
 from typing import TYPE_CHECKING, TypedDict
 
+from calibre.db.view import sanitize_sort_field_name
 from calibre.ebooks.metadata import authors_to_string
 from calibre.srv.errors import HTTPBadRequest, HTTPPreconditionRequired, HTTPUnprocessableEntity
 from calibre.srv.routes import endpoint, json
@@ -36,6 +37,9 @@ def fts_search(ctx: Context, rd: RequestData) -> dict[str, object]:
     Perform the specified full text query.
 
     Optional: ?query=<search query>&library_id=<default library>&use_stemming=<y or n>&query_id=arbitrary&restriction=arbitrary&vl=<virtual library>
+    &sort=<relevance or a sortable field>&sort_order=<asc or desc>
+
+    Results are sorted by relevance, unless another sort field is specified.
     """
 
     db = get_library_data(ctx, rd, strict_library_id=True)[0]
@@ -52,6 +56,13 @@ def fts_search(ctx: Context, rd: RequestData) -> dict[str, object]:
     qid = rd.query.get('query_id')
     if qid:
         ans['query_id'] = qid
+    sort_field = rd.query.get('sort') or 'relevance'
+    if sort_field != 'relevance':
+        sort_field = sanitize_sort_field_name(db.field_metadata, sort_field)
+        # Not sortable_field_keys() as that includes fields multisort() fails on
+        if sort_field not in {sanitize_sort_field_name(db.field_metadata, k) for k in db.field_metadata.ui_sortable_field_keys()}:
+            raise HTTPBadRequest(f'{sort_field} is not a valid sort field')
+    sort_ascending = rd.query.get('sort_order', 'desc') == 'asc'
     book_ids = book_ids_from_user_restriction(ctx, rd, db)
     vl = rd.query.get('vl') or ''
     if vl:
@@ -77,7 +88,7 @@ def fts_search(ctx: Context, rd: RequestData) -> dict[str, object]:
     from calibre.db import FTSQueryError
 
     try:
-        ans['results'] = tuple(
+        results = tuple(
             db.fts_search(
                 query,
                 use_stemming=use_stemming,
@@ -88,6 +99,13 @@ def fts_search(ctx: Context, rd: RequestData) -> dict[str, object]:
         )
     except FTSQueryError as e:
         raise HTTPUnprocessableEntity(str(e))
+    if sort_field != 'relevance' and results:
+        sorted_ids = db.multisort([(sort_field, sort_ascending)], ids_to_sort=dict.fromkeys(r['book_id'] for r in results))
+        position = {book_id: i for i, book_id in enumerate(sorted_ids)}
+        # Both sorts are stable, so books with equal values and the formats of
+        # each book stay in order of relevance
+        results = tuple(sorted(results, key=lambda r: position[r['book_id']]))
+    ans['results'] = results
     return ans
 
 
@@ -137,7 +155,10 @@ def fts_snippets(ctx: Context, rd: RequestData, book_ids: str) -> dict[str, obje
     Perform the specified full text query and return the results with snippets restricted to the specified book ids.
 
     Optional: ?query=<search query>&library_id=<default library>&use_stemming=<y or n>
-    &query_id=arbitrary&snippet_size=32&highlight_start=\x1c&highlight_end=\x1e
+    &query_id=arbitrary&snippet_size=32&highlight_start=\x1c&highlight_end=\x1e&snippets_per_format=1
+
+    snippets_per_format is the maximum number of snippets to return for each format of a book, from 1 to 10.
+    Snippets that are the same in different formats are returned once.
     """
     db = get_library_data(ctx, rd, strict_library_id=True)[0]
     if not db.is_fts_enabled():
@@ -158,6 +179,10 @@ def fts_snippets(ctx: Context, rd: RequestData, book_ids: str) -> dict[str, obje
         ssz = int(rd.query.get('snippet_size', 32))
     except Exception:
         raise HTTPBadRequest('Invalid snippet size')
+    try:
+        max_snippets = max(1, min(int(rd.query.get('snippets_per_format', 1)), 10))
+    except Exception:
+        raise HTTPBadRequest('Invalid number of snippets per format')
     snippets: dict[int, dict[str, SnippetEntry]] = {bid: {} for bid in bids}
     ans: dict[str, object] = {}
     qid = rd.query.get('query_id')
@@ -175,16 +200,21 @@ def fts_snippets(ctx: Context, rd: RequestData, book_ids: str) -> dict[str, obje
             highlight_end=rd.query.get('highlight_end', '\x1e'),
             restrict_to_book_ids=bids,
             snippet_size=ssz,
+            max_snippets=max_snippets,
         ):
             r = snippets[x['book_id']]
-            q = sanitize_pat.sub('', x['text'])
-            r.setdefault(
-                q,
-                {
-                    'formats': [],
-                    'text': x['text'],
-                },
-            )['formats'].append(x['format'])
+            for text in x.get('snippets', (x['text'],)):
+                q = sanitize_pat.sub('', text)
+                formats = r.setdefault(
+                    q,
+                    {
+                        'formats': [],
+                        'text': text,
+                    },
+                )['formats']
+                # A passage can occur more than once in a format
+                if x['format'] not in formats:
+                    formats.append(x['format'])
     except FTSQueryError as e:
         raise HTTPUnprocessableEntity(str(e))
     ans['snippets'] = {bid: tuple(v.values()) for bid, v in snippets.items()}

@@ -183,7 +183,7 @@ def read_series(root: _Element) -> tuple[str, float] | tuple[None, None]:
 
 
 def read_user_metadata(mi: Metadata, root: _Element) -> None:
-    from calibre.ebooks.metadata.book.json_codec import decode_is_multiple
+    from calibre.ebooks.metadata.book.json_codec import decode_is_multiple, disable_composite_evaluation
     from calibre.utils.config import from_json
 
     fields = set()
@@ -199,6 +199,7 @@ def read_user_metadata(mi: Metadata, root: _Element) -> None:
                         try:
                             fm = json.loads(fm, object_hook=from_json)
                             decode_is_multiple(fm)
+                            disable_composite_evaluation(fm)
                             mi.set_user_metadata(name, fm)
                             fields.add(name)
                         except Exception:
@@ -747,6 +748,44 @@ def find_tests() -> unittest.TestSuite:
             mi.pubdate = parse_date('2001-06-02', assume_utc=True)
             pubdate = metadata_from_xmp_packet(metadata_to_xmp_packet(mi)).pubdate
             self.assertEqual(pubdate.year if pubdate else None, 2001)
+
+        def test_read_after_toc_import(self) -> None:
+            # toc.py registers XPath extension functions globally, its prefix
+            # must not hide the calibre namespace used here
+            from calibre.ebooks.oeb.polish.toc import TOC
+
+            TOC()  # ensure the lazy import actually happens
+            mi = Metadata('T', ['A'])
+            mi.series, mi.series_index = 'S', 7
+            ans = metadata_from_xmp_packet(metadata_to_xmp_packet(mi))
+            self.assertEqual((ans.series, ans.series_index), ('S', 7))
+
+        def test_doi(self) -> None:
+            prism_ns = NS_MAP['prism']
+            # Registrant codes can have more than four digits and subdivisions
+            for doi in ('10.1000/182', '10.48550/arXiv.2301.00001', '10.21105/joss.01234', '10.1000.10/123456'):
+                with self.subTest(doi=doi):
+                    self.assertEqual(check_doi(f'doi:{doi}'), doi)
+                    self.assertEqual(check_doi(f'https://doi.org/{doi}'), doi)
+                    raw = packet('App', title='T').replace(b'</dc:title>', f'</dc:title><dc:identifier>doi:{doi}</dc:identifier>'.encode())
+                    self.assertEqual(metadata_from_xmp_packet(raw).get_identifiers().get('doi'), doi)
+                    prism = f'<rdf:Description rdf:about="" xmlns:prism="{prism_ns}"><prism:doi>{doi}</prism:doi></rdf:Description>'
+                    raw = packet('App', title='T').replace(b'</rdf:RDF>', prism.encode() + b'</rdf:RDF>')
+                    self.assertEqual(metadata_from_xmp_packet(raw).get_identifiers().get('doi'), doi)
+            for val in ('10.123/x', '10.1234', 'ISBN 9780306406157', 'v210.12345/6', 'build 3.10.20230/1', '(10.1234/).'):
+                with self.subTest(val=val):
+                    self.assertIsNone(check_doi(val))
+            sici = '10.1002/(SICI)1097-4636(199709)36:4<433::AID-JBM1>3.0.CO;2-#'
+            for val, expected in (
+                ('JOSS, 10.21105/joss.01234, 2022', '10.21105/joss.01234'),
+                ('(doi:10.21105/joss.01234).', '10.21105/joss.01234'),
+                ('<https://doi.org/10.1000/182>;', '10.1000/182'),
+                ('"10.1000/a(b)"', '10.1000/a(b)'),
+                (f'[{sici}]', sici),
+                ('doi.10.1000/182', '10.1000/182'),
+            ):
+                with self.subTest(val=val):
+                    self.assertEqual(check_doi(val), expected)
 
     return unittest.defaultTestLoader.loadTestsFromTestCase(TestXMP)
 

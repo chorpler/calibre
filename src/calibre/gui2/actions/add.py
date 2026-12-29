@@ -522,19 +522,23 @@ class AddAction(InterfaceAction):
         to_device = self.gui.stack.currentIndex() != 0
         self._add_books(paths, to_device)
 
-    def remote_file_dropped_on_book(self, url: str, fname: str) -> None:
+    def remote_file_dropped_on_book(self, url: str, fname: str, cid: int | None = None) -> None:
         if self.gui.current_view() is not self.gui.library_view:
             return
         db = self.gui.current_db
-        current_idx = self.gui.library_view.currentIndex()
-        if not current_idx.isValid():
-            return
-        cid = db.id(current_idx.row())
+        if cid is None:
+            current_idx = self.gui.library_view.currentIndex()
+            if not current_idx.isValid():
+                return
+            cid = db.id(current_idx.row())
         from calibre.gui2.dnd import DownloadDialog
 
         d = DownloadDialog(url, fname, self.gui)
         d.start_download()
         if d.err is None:
+            if self.gui.current_db is not db:
+                error_dialog(self.gui, _('Library changed'), _('Cannot add the file {} as the calibre library has changed.').format(fname), show=True)
+                return
             self.files_dropped_on_book(None, [d.fpath], cid=cid)
 
     def files_dropped_on_book(self, event: QDropEvent | None, paths: Iterable[str], cid: int | None = None, do_confirm: bool = True) -> None:
@@ -548,6 +552,9 @@ class AddAction(InterfaceAction):
             if not current_idx.isValid():
                 return
             cid = db.id(current_idx.row()) if cid is None else cid
+        if not db.new_api.has_id(cid):
+            error_dialog(self.gui, _('Book not found'), _('Cannot add files as the book has been deleted from the library.'), show=True)
+            return
         formats = []
         from calibre.gui2.dnd import image_extensions
 

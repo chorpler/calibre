@@ -22,9 +22,7 @@ if TYPE_CHECKING:
 def get_cover(docx: DOCX) -> tuple[str | None, bytes] | None:
     doc = docx.document
     get = docx.namespace.get
-    images = docx.namespace.XPath(
-        '//*[name()="w:drawing" or name()="w:pict"]/descendant::*[(name()="a:blip" and @r:embed) or (name()="v:imagedata" and @r:id)][1]'
-    )
+    images = docx.namespace.XPath('//*[self::w:drawing or self::w:pict]/descendant::*[self::a:blip[@r:embed] or self::v:imagedata[@r:id]][1]')
     rid_map = docx.document_relationships[0]
     for image in images(doc):
         rid = get(image, 'r:embed') or get(image, 'r:id')
@@ -145,6 +143,9 @@ def find_tests() -> unittest.TestSuite:
     core_rel = (
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
     )
+    app_rel = (
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>'
+    )
     core_override = '<Override PartName="{}" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
     core = (
         '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"'
@@ -154,12 +155,12 @@ def find_tests() -> unittest.TestSuite:
         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>'
     )
 
-    def make_docx(rels: str = '', override: str = '', has_core: bool = False, core: str = core, app: str | None = None) -> BytesIO:
+    def make_docx(rels: str = '', override: str = '', has_core: bool = False, core: str = core, app: str | None = None, doc: str = document) -> BytesIO:
         stream = BytesIO()
         with ZipFile(stream, 'w') as zf:
             zf.writestr('[Content_Types].xml', ct_tmpl.format(override))
             zf.writestr('_rels/.rels', rels_tmpl.format(rels))
-            zf.writestr('word/document.xml', document)
+            zf.writestr('word/document.xml', doc)
             if has_core:
                 zf.writestr('docProps/core.xml', core)
             if app is not None:
@@ -189,6 +190,30 @@ def find_tests() -> unittest.TestSuite:
             c = DOCX(stream, extract=False)
             self.assertEqual(c.relationships.get(c.namespace.names['DOCPROPS']), 'docProps/core.xml')
             c.close()
+
+        def test_cover_namespace_prefixes(self) -> None:
+            from calibre.ebooks.docx.names import DOCXNamespace
+            from calibre.utils.img import create_canvas, image_to_data
+
+            ns = DOCXNamespace().namespaces
+            cover = image_to_data(create_canvas(400, 500), fmt='PNG')
+            for picture in (
+                '<x:drawing><d:graphic><d:graphicData><d:blip rel:embed="cover"/></d:graphicData></d:graphic></x:drawing>',
+                '<x:pict><shape:shape><shape:imagedata rel:id="cover"/></shape:shape></x:pict>',
+            ):
+                doc = (
+                    f'<x:document xmlns:x="{ns["w"]}" xmlns:rel="{ns["r"]}" xmlns:d="{ns["a"]}" xmlns:shape="{ns["v"]}">'
+                    f'<x:body><x:p><x:r>{picture}</x:r></x:p></x:body></x:document>'
+                )
+                stream = make_docx(override='<Default Extension="png" ContentType="image/png"/>', doc=doc)
+                with ZipFile(stream, 'a') as zf:
+                    zf.writestr('word/media/cover.png', cover)
+                    zf.writestr(
+                        'word/_rels/document.xml.rels',
+                        f'<Relationships xmlns="{ns["pr"]}"><Relationship Id="cover" Type="{ns["r"]}/image" Target="media/cover.png"/></Relationships>',
+                    )
+                stream.seek(0)
+                self.assertEqual(get_metadata(stream).cover_data, ('png', cover))
 
         def test_core_properties_present(self) -> None:
             self.check(make_docx(core_rel, core_override.format('/docProps/core.xml'), has_core=True))
@@ -232,10 +257,6 @@ def find_tests() -> unittest.TestSuite:
                 '<dc:description>Old comments</dc:description><dc:language>fr</dc:language>',
             )
             app = '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Company>Old publisher</Company></Properties>'
-            app_rel = (
-                '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"'
-                ' Target="docProps/app.xml"/>'
-            )
             stream = make_docx(core_rel + app_rel, core_override.format('/docProps/core.xml'), has_core=True, core=full_core, app=app)
             set_metadata(stream, mi, apply_null=apply_null, null_fields=null_fields)
             stream.seek(0)
@@ -275,6 +296,34 @@ def find_tests() -> unittest.TestSuite:
                 mi.languages = [lang]
                 self.assertEqual(self.roundtrip(mi).languages, ['fra'])
                 self.assertEqual(self.roundtrip(mi, apply_null=True).languages, [])
+
+        def test_docx_property_text(self) -> None:
+            props = core.replace('Old', 'River<!-- note -->bank').replace(
+                '<dc:subject>Kept</dc:subject>',
+                '<dc:creator>Sam<!-- note -->ple Author</dc:creator><dc:subject>New<!-- note --> England</dc:subject>'
+                '<cp:keywords>One;Two<?edit x?> words;Three</cp:keywords><dc:language><!-- note -->en</dc:language>',
+            )
+            app = (
+                '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+                '<Company>Test <!-- note -->Press</Company></Properties>'
+            )
+            stream = make_docx(core_rel + app_rel, core_override.format('/docProps/core.xml'), has_core=True, core=props, app=app)
+            mi = get_metadata(stream)
+            self.assertEqual(mi.title, 'Riverbank')
+            self.assertEqual(mi.authors, ['Sample Author'])
+            self.assertEqual(mi.tags, ['New England', 'One', 'Two words', 'Three'])
+            self.assertEqual(mi.languages, ['eng'])
+            self.assertEqual(mi.publisher, 'Test Press')
+
+        def test_docx_split_subject(self) -> None:
+            props = core.replace('Kept', 'New<!-- note --> England')
+            stream = make_docx(core_rel, core_override.format('/docProps/core.xml'), has_core=True, core=props)
+            mi = Metadata('Updated', ['Author'])
+            mi.tags = ['Another', 'New England']
+            set_metadata(stream, mi)
+            stream.seek(0)
+            # A retained subject still comes before the keywords.
+            self.assertEqual(get_metadata(stream).tags, ['New England', 'Another'])
 
         def test_docx_subject_read_as_tag(self) -> None:
             # A subject that is no longer a tag must not come back as one

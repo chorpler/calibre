@@ -6,16 +6,18 @@ import os
 from base64 import standard_b64encode
 from compression import zlib
 from functools import partial
-from http.client import FORBIDDEN, METHOD_NOT_ALLOWED, NOT_FOUND, OK
+from http.client import BAD_REQUEST, FORBIDDEN, METHOD_NOT_ALLOWED, NOT_FOUND, NOT_MODIFIED, OK
 from io import BytesIO
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlencode
 
 from calibre.constants import config_dir
 from calibre.db.notes.connect import hash_data
+from calibre.db.tests.base import days_later
 from calibre.ebooks.metadata.meta import get_metadata
 from calibre.srv.tests.base import LibraryBaseTest
 from calibre.srv.utils import encode_name
+from calibre.utils.date import now
 from calibre.utils.localization import _
 from calibre.utils.resources import get_image_path as I
 from calibre.utils.themed_icons import remove_themed_icon_files, theme_variant_names
@@ -141,6 +143,15 @@ class ContentTest(LibraryBaseTest):
             r, data = request('s?ids=1,2')
             self.ae(set(data), {'1', '2'})
 
+            # The paths of files on the server are not sent
+            for prefix, url in (('/ajax/book', '/1'), ('/ajax/books', '?ids=1'), ('/get/json', '/1')):
+                r, data = make_request(conn, url, prefix=prefix)
+                formats = data.get('1', data)['format_metadata']
+                self.assertTrue(formats, prefix)
+                for fm in formats.values():
+                    self.assertIn('size', fm)
+                    self.assertNotIn('path', fm, prefix)
+
     # }}}
 
     def test_move_duplicate_to_library(self) -> None:  # {{{
@@ -226,6 +237,51 @@ class ContentTest(LibraryBaseTest):
 
     # }}}
 
+    def test_fts_search_sort(self) -> None:  # {{{
+        with self.create_server() as server:
+            ctx = server.handler.router.ctx
+            assert ctx is not None
+            db = ctx.library_broker.get(None)
+            assert db is not None
+            db.set_field('title', {1: 'Beta', 2: 'Gamma', 3: 'Alpha'})
+            # Results in order of relevance, the formats of a book need not be adjacent
+            relevance = ((2, 'FMT1'), (1, 'EPUB'), (3, 'TXT'), (2, 'EPUB'))
+
+            def fake_fts_search(query: str, process_each_result: Callable[[dict[str, object]], object] | None = None, **kwargs: object) -> Iterator[object]:
+                for i, (book_id, fmt) in enumerate(relevance):
+                    result: dict[str, object] = {'id': i, 'book_id': book_id, 'format': fmt}
+                    yield process_each_result(result) if process_each_result else result
+
+            db.is_fts_enabled = lambda: True
+            db.fts_indexing_progress = lambda: (0, 0, None)
+            db.fts_search = fake_fts_search
+            conn = server.connect()
+
+            def search(**query: str) -> list[tuple[int, str]] | int:
+                r, data = make_request(conn, '/fts/search?' + urlencode({'query': 'x', **query}), prefix='')
+                if r.status != OK:
+                    return r.status
+                assert isinstance(data, dict)
+                return [(x['book_id'], x['format']) for x in data['results']]
+
+            self.ae(search(), list(relevance))
+            self.ae(search(sort='relevance', sort_order='asc'), list(relevance))
+            # The formats of each book stay in order of relevance
+            self.ae(search(sort='title', sort_order='asc'), [(3, 'TXT'), (1, 'EPUB'), (2, 'FMT1'), (2, 'EPUB')])
+            self.ae(search(sort='title', sort_order='desc'), [(2, 'FMT1'), (2, 'EPUB'), (1, 'EPUB'), (3, 'TXT')])
+            # The book list sends the hidden sort fields
+            self.ae(search(sort='sort', sort_order='asc'), [(3, 'TXT'), (1, 'EPUB'), (2, 'FMT1'), (2, 'EPUB')])
+            self.ae(search(sort='id'), [(3, 'TXT'), (2, 'FMT1'), (2, 'EPUB'), (1, 'EPUB')])
+            # Books with equal values stay in order of relevance
+            db.set_field('rating', {1: 4, 2: 4, 3: 4})
+            by_book = [(2, 'FMT1'), (2, 'EPUB'), (1, 'EPUB'), (3, 'TXT')]
+            self.ae(search(sort='rating', sort_order='asc'), by_book)
+            self.ae(search(sort='rating', sort_order='desc'), by_book)
+            for field in ('no-such-field', 'marked', 'series_sort', 'au_map'):
+                self.ae(search(sort=field), BAD_REQUEST, field)
+
+    # }}}
+
     def test_data_file_paths_are_confined_to_book_dir(self) -> None:  # {{{
         with self.create_server(auth=True, auth_mode='basic') as server:
             server.handler.ctx.user_manager.add_user('12', 'test')
@@ -260,19 +316,24 @@ class ContentTest(LibraryBaseTest):
                 self.ae(f.read(), b'outside')
             self.assertNotIn('data/' + bad_name, data['data_files'])
 
-            r, data = make_request(
-                conn,
-                url_for('/data-files/remove', book_id=1),
-                prefix='',
-                method='POST',
-                username='12',
-                password='test',
-                headers={'Content-Type': 'application/json'},
-                data=json.dumps(['data/' + bad_name]).encode('utf-8'),
-            )
-            self.ae(r.status, OK)
+            def remove(relpath: str) -> int:
+                return make_request(
+                    conn,
+                    url_for('/data-files/remove', book_id=1),
+                    prefix='',
+                    method='POST',
+                    username='12',
+                    password='test',
+                    headers={'Content-Type': 'application/json'},
+                    data=json.dumps([relpath]).encode('utf-8'),
+                )[0].status
+
+            self.ae(remove('data/' + bad_name), OK)
             with open(victim, 'rb') as f:
                 self.ae(f.read(), b'outside')
+            # Only data files can be removed, not the other files of a book
+            self.ae(remove(os.path.basename(db.format_abspath(1, 'FMT1'))), BAD_REQUEST)
+            self.assertTrue(os.path.exists(db.format_abspath(1, 'FMT1')))
 
     # }}}
 
@@ -308,6 +369,45 @@ class ContentTest(LibraryBaseTest):
             # setting is changed for an already built tree
             res = fork_job('calibre.srv.tests.ajax', 'gui_tag_browser_tags', args=(self.library_path, (False, True, False)), no_output=True)['result']
             self.ae(res, [normal, folders_first, normal])
+
+    # }}}
+
+    def test_caches_expire_when_day_changes(self) -> None:  # {{{
+        "Test that the server does not use searches or categories computed on a previous day"
+        with self.create_server() as server:
+            db = server.handler.router.ctx.library_broker.get(None)
+            # A category whose items change with the date while the set of books it is computed for does not
+            db.create_custom_column('cvl', 'CVL', 'composite', False, display={'composite_template': '{virtual_libraries}', 'make_category': True})
+        with self.create_server() as server:
+            db = server.handler.router.ctx.library_broker.get(None)
+            db.set_field('timestamp', {book_id: now() for book_id in db.all_book_ids()})
+            db.set_pref('virtual_libraries', {'New': 'date:today'})
+            conn = server.connect()
+
+            def get(url: str, **query: str) -> dict:
+                r, data = make_request(conn, f'{url}?' + urlencode({'library_id': db.server_library_id} | query), prefix='')
+                self.ae(r.status, OK)
+                return data
+
+            def check(num: int) -> None:
+                self.ae(get('/ajax/search', query='date:today')['total_num'], num)
+                self.ae(get('/ajax/search', vl='New')['total_num'], num)
+                items = get('/interface-data/tag-browser')['item_map']
+                self.ae('New' in {x['name'] for x in items.values()}, bool(num))
+                names = {x['name'] for x in get('/ajax/category/' + encode_name('#cvl'))['items']}
+                self.ae('New' in names, bool(num))
+
+            def tag_browser_status(etag: str = '') -> tuple[int, str]:
+                url = '/interface-data/tag-browser?' + urlencode({'library_id': db.server_library_id, 'vl': 'New'})
+                r = make_request(conn, url, headers={'If-None-Match': etag} if etag else {}, prefix='')[0]
+                return r.status, r.getheader('ETag')
+
+            check(len(db.all_book_ids()))
+            etag = tag_browser_status()[1]
+            self.ae(tag_browser_status(etag)[0], NOT_MODIFIED)
+            with days_later(1):
+                check(0)
+                self.ae(tag_browser_status(etag)[0], OK)
 
     # }}}
 
@@ -461,6 +561,15 @@ class ContentTest(LibraryBaseTest):
             self.ae(set(data['book_ids']), {2})
             r, data = request('/search?' + urlencode({'query': 'template:"{tags}#@#:t:=Tag One"'}))
             self.ae(r.status, 400)
+            r, data = request('/search?' + urlencode({'query': 'rating:abc'}))
+            self.ae(r.status, 400)
+            body = json.dumps({'query': 'rating:abc', 'offset': 0, 'sort': 'title', 'sort_order': 'asc', 'vl': ''})
+            r, data = request('/interface-data/more-books', prefix='', method='POST', data=body)
+            self.ae(r.status, BAD_REQUEST)
+            r, data = request('/mobile?' + urlencode({'search': 'rating:abc'}), prefix='')
+            self.ae(r.status, BAD_REQUEST)
+            self.ae(r.getheader('Content-Type'), 'text/html; charset=UTF-8')
+            self.assertIn(b'Invalid search expression', data)
 
     # }}}
 
@@ -686,9 +795,13 @@ class ContentTest(LibraryBaseTest):
                 **kwargs: object,
             ) -> Iterator[object]:
                 candidate_ids = {1, 3} if restrict_to_book_ids is None else set(restrict_to_book_ids) & {1, 3}
+                max_snippets = kwargs.get('max_snippets', 1)
                 for book_id in sorted(candidate_ids):
-                    result = {'id': book_id, 'book_id': book_id, 'format': 'TXT', 'text': 'matching text'}
-                    yield process_each_result(result) if process_each_result else result
+                    for fmt in ('TXT', 'EPUB'):
+                        result: dict[str, object] = {'id': book_id, 'book_id': book_id, 'format': fmt, 'text': 'matching text'}
+                        if isinstance(max_snippets, int) and max_snippets > 1:
+                            result['snippets'] = ['matching text', f'more {fmt}', 'matching  text'][:max_snippets]
+                        yield process_each_result(result) if process_each_result else result
 
             db.is_fts_enabled = lambda: True
             db.fts_indexing_progress = lambda: (0, 0, None)
@@ -699,6 +812,18 @@ class ContentTest(LibraryBaseTest):
             ae({x['book_id'] for x in data['results']}, set())
             data = ok('/fts/snippets/1,3?' + urlencode({'query': 'matching'}))
             ae(set(map(int, data['snippets'])), {1})
+            ae(data['snippets']['1'], [{'formats': ['TXT', 'EPUB'], 'text': 'matching text'}])
+            # Several snippets per format, merged when they are the same in
+            # different formats or differ only in whitespace
+            data = ok('/fts/snippets/1?' + urlencode({'query': 'matching', 'snippets_per_format': 3}))
+            ae(
+                data['snippets']['1'],
+                [
+                    {'formats': ['TXT', 'EPUB'], 'text': 'matching text'},
+                    {'formats': ['TXT'], 'text': 'more TXT'},
+                    {'formats': ['EPUB'], 'text': 'more EPUB'},
+                ],
+            )
 
             # Not going test legacy and opds as they are too painful
 
@@ -887,7 +1012,6 @@ class ContentTest(LibraryBaseTest):
 
     def test_book_storage(self) -> None:  # {{{
         "Test the per book storage endpoints"
-        from http.client import BAD_REQUEST
 
         ae = self.assertEqual
 

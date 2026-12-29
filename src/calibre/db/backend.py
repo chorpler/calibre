@@ -727,6 +727,7 @@ class DB:
         progress_callback: Callable[[str | None, int], object] = lambda x, y: True,
         load_user_formatter_functions: bool = True,
         temp_db_path: str | None = None,
+        check_path_length: bool = True,
     ) -> None:
         self.is_closed = False
         if isinstance(library_path, bytes):
@@ -737,7 +738,7 @@ class DB:
         self.dbpath = os.path.join(library_path, 'metadata.db')
         self.dbpath = os.environ.get('CALIBRE_OVERRIDE_DATABASE_PATH', self.dbpath)
 
-        if iswindows and len(self.library_path) + 4 * self.PATH_LIMIT + 10 > 259:
+        if check_path_length and iswindows and len(self.library_path) + 4 * self.PATH_LIMIT + 10 > 259:
             raise ValueError(
                 _('Path to library ({0}) too long. It must be less than {1} characters.').format(self.library_path, 259 - 4 * self.PATH_LIMIT - 10)
             )
@@ -745,7 +746,7 @@ class DB:
         if not exists:
             # Be more strict when creating new libraries as the old calculation
             # allowed for max path lengths of 265 chars.
-            if iswindows and len(self.library_path) > self.WINDOWS_LIBRARY_PATH_LIMIT:
+            if check_path_length and iswindows and len(self.library_path) > self.WINDOWS_LIBRARY_PATH_LIMIT:
                 raise ValueError(_('Path to library too long. It must be less than %d characters.') % self.WINDOWS_LIBRARY_PATH_LIMIT)
 
         if temp_db_path is not None:
@@ -1520,6 +1521,7 @@ class DB:
         restrict_to_book_ids: Collection[int] | None,
         return_text: bool,
         process_each_result: Callable[[FTSSearchResult], FTSSearchResult] | None,
+        max_snippets: int = 1,
     ) -> Generator[FTSSearchResult, bool | None]:
         assert self.fts is not None
         yield from self.fts.search(
@@ -1531,6 +1533,7 @@ class DB:
             restrict_to_book_ids,
             return_text,
             process_each_result,
+            max_snippets,
         )
 
     def shutdown_fts(self) -> None:
@@ -3072,7 +3075,6 @@ class DB:
                 except Exception:
                     removals.append((annot_id,))
                     continue
-                now = utcnow()
                 new_annot: JSONDict = {'removed': True, 'timestamp': ts, 'type': annot_type}
                 uuid = annot_data.get('uuid')
                 if uuid is not None:
@@ -3080,25 +3082,34 @@ class DB:
                 else:
                     new_annot['title'] = annot_data['title']
                 replacements.append((json.dumps(new_annot), timestamp, annot_id))
-        if replacements:
-            self.executemany("UPDATE annotations SET annot_data=?, timestamp=?, searchable_text='' WHERE id=?", replacements)
-        if removals:
-            self.executemany('DELETE FROM annotations WHERE id=?', removals)
+        with self.conn:
+            cursor = self.conn.cursor()
+            books = set()
+            if replacements:
+                books.update(cursor.executemany("UPDATE annotations SET annot_data=?, timestamp=?, searchable_text='' WHERE id=? RETURNING book", replacements))
+            if removals:
+                books.update(cursor.executemany('DELETE FROM annotations WHERE id=? RETURNING book', removals))
+            if books:
+                cursor.executemany('INSERT OR IGNORE INTO annotations_dirtied (book) VALUES (?)', books)
 
     def update_annotations(self, annot_id_map: Mapping[int, JSONDict]) -> None:
         now = utcnow()
         ts = now.isoformat()
         timestamp = (now - EPOCH).total_seconds()
         with self.conn:
+            books = set()
             for annot_id, annot in annot_id_map.items():
                 atype = annot['type']
                 aid, text = annot_db_data(annot)
                 if aid is not None:
                     annot['timestamp'] = ts
-                    self.execute(
-                        'UPDATE annotations SET annot_data=?, timestamp=?, annot_type=?, searchable_text=?, annot_id=? WHERE id=?',
+                    updated = self.execute(
+                        'UPDATE annotations SET annot_data=?, timestamp=?, annot_type=?, searchable_text=?, annot_id=? WHERE id=? RETURNING book',
                         (json.dumps(annot), timestamp, atype, text, aid, annot_id),
                     )
+                    books.update(updated)
+            if books:
+                self.executemany('INSERT OR IGNORE INTO annotations_dirtied (book) VALUES (?)', books)
 
     def all_annotations(
         self,

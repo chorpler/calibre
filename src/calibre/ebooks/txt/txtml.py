@@ -350,6 +350,81 @@ def find_tests() -> unittest.TestSuite:
             text = convert(html, ('txt_output_formatting', 'textile', 3))
             self.assertIn('Ask NASA or EX(Example) today.', text)
 
+        def test_missing_image_source(self) -> None:
+            html = (
+                '<html><body><p>See <img alt="Figure 1" srcset="graph.png 1x"> below.</p>'
+                '<p><img>After.</p><p><img src="x.png" alt="Map"> legend.</p>'
+                '<p>A<br><img alt="Figure"> below.<br><img src="x.png" alt="Map"> key.</p></body></html>'
+            )
+            for fmt in ('markdown', 'textile'):
+                with self.subTest(fmt=fmt):
+                    text = convert(html, ('txt_output_formatting', fmt, 3), ('keep_image_references', True, 3))
+                    self.assertIn('See Figure 1 below.', text)
+                    self.assertIn('After.', text)
+                    self.assertIn('Figure below.', text)
+                    image = '![Map](x.png)' if fmt == 'markdown' else '!x.png(Map)!'
+                    self.assertIn(image + ' legend.', text)
+                    self.assertIn(image + ' key.', text)
+
+        def test_markdown_literal_entity_text(self) -> None:
+            html = (
+                '<html><body><p>&amp;#60; <code>&amp;copy;</code></p><ul><li><pre>&amp;#169;</pre></li></ul>'
+                '<p><a href="http://a.com" title="&amp;copy;">l</a></p></body></html>'
+            )
+            md = convert(html, ('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3))
+            self.assertIn('[l](http://a.com "&amp;copy;")', md)
+            # Read the Markdown back
+            with TemporaryDirectory() as tdir:
+                src, dest = Path(tdir) / 'input.md', Path(tdir) / 'output.txt'
+                src.write_text(f'title: T &copy;\n\n{md}', encoding='utf-8')
+                plumber = Plumber(str(src), str(dest), DevNull())
+                plumber.run()
+                text = dest.read_text(encoding='utf-8')
+            for expected in ('&#60; &copy;', '&#169;'):
+                self.assertIn(expected, text)
+            self.assertEqual(plumber.oeb.metadata.title[0].value, 'T ©')
+
+        def test_markdown_link_destinations(self) -> None:
+            html = (
+                '<html><body>'
+                '<p>See <a href="https://example.org/a)b#part" title="Source">one</a> and <a href="https://example.org/c(d">two</a>.</p>'
+                '<p>See <img src="cover).png" alt="Cover"> or <img src="my file.png" alt="Photo"></p>'
+                '<p><a href="https://example.org/one%29two">encoded</a> <img src="cover.png" alt=""></p>'
+                '</body></html>'
+            )
+            text = convert(html, ('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3), ('keep_image_references', True, 3))
+            self.assertEqual(
+                [line for line in text.splitlines() if line],
+                [
+                    'See [one](<https://example.org/a)b#part> "Source") and [two](<https://example.org/c(d>).',
+                    'See ![Cover](<cover).png>) or ![Photo](<my file.png>)',
+                    '[encoded](https://example.org/one%29two) ![](cover.png)',
+                ],
+            )
+
+        def test_markdown_link_quoted_titles(self) -> None:
+            from html import escape
+
+            from html5_parser import parse
+
+            from calibre.ebooks.txt.processor import convert_markdown
+
+            urls = (
+                'http://x.com/a_(b)',
+                'http://x.com/a(b',
+                'http://x.com/a b',
+                'http://x.com/a)(b',
+                'http://x.com/a"b',
+                "http://x.com/a'(b)",
+                r'http://x.com/a\(b',
+                'http://x.com/a\\',
+            )
+            body = ''.join(f'<p><a href="{escape(url)}" title="say &quot;hi&quot; &amp;amp;">t</a></p>' for url in urls)
+            text = convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3))
+            self.assertIn('[t](http://x.com/a_(b) "say &quot;hi&quot; &amp;amp;")', text)
+            links = [(a.get('href'), a.get('title')) for a in parse(convert_markdown(text)).iter('a')]
+            self.assertEqual(links, [(url, 'say "hi" &amp;') for url in urls])
+
         def test_markdown_image_alt(self) -> None:
             html = '<html><body><p>A <img src="x.png"> B <img src="x.png" alt="R ]"></p></body></html>'
             text = convert(html, ('txt_output_formatting', 'markdown', 3), ('keep_image_references', True, 3))
@@ -454,12 +529,583 @@ def find_tests() -> unittest.TestSuite:
                     '<h1>a <span style="font-weight:normal">n <span style="font-weight:bold">b</span></span></h1>'
                 ),
                 [
-                    '**[t',
-                    'u',
-                    r'](http://x.com) xy\*z**',
+                    r'**[t u](http://x.com)**',
+                    r'**xy\*z**',
                     '# a n **b**',
                 ],
             )
+
+        def test_markdown_blocks(self) -> None:
+            def md(html: str) -> str:
+                text = convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'markdown', 3))
+                return re.sub(r'\n{3,}', '\n\n', text).rstrip()
+
+            # Preformatted text keeps its lines and indentation
+            self.assertEqual(
+                md('<pre><b>def</b> f(x):\n    <i>return</i> x &lt; 1\n\n\tend</pre><p>a</p>'),
+                '    def f(x):\n        return x < 1\n\n            end\n\na',
+            )
+            # All the blocks in list items and quotes are inside them
+            self.assertEqual(
+                md('<ul><li><p>a</p><p>b</p></li><li>c<ul><li>d<p>e</p></li></ul>f</li></ul>g'),
+                '+ a\n\n\tb\n\n+ c\n\t+ d\n\n\t\te\n\n\tf\n\ng',
+            )
+            self.assertEqual(
+                md('<ol><li>a<pre>b\n  c</pre></li><li>d</li></ol>'),
+                '1.  a\n\n\t    b\n\t      c\n\n2. d',
+            )
+            self.assertEqual(
+                md('<blockquote><p>a</p><ul><li><p>b</p><p>c</p></li></ul></blockquote><p>d</p>'),
+                '>\n> a\n>\n> + b\n>\n>     c\n\nd',
+            )
+            # Text next to a block is not joined to it, headings are a single line
+            self.assertEqual(md('x<p>a</p>y<h1>b<br/>c</h1>z<ul><li>d</li></ul>'), 'x\n\na\n\ny\n\n# b c\n\nz\n\n+ d')
+            # Text that looks like Markdown or HTML
+            self.assertEqual(
+                md('<p>- a<br/>&gt; b</p><p>1984. c 1. -</p><p>---</p><p>&lt;p&gt; &amp;lt; 1 &lt; 2 &amp; 3</p><table><tr><td>- d</td></tr></table>'),
+                '\\- a  \n\\> b\n\n1984\\. c 1. -\n\n\\---\n\n&lt;p> &amp;lt; 1 < 2 & 3\n\n|     |\n| --- |\n| - d |',
+            )
+
+        def test_markdown_inline_blocks(self) -> None:
+            def md(html: str) -> str:
+                recs = (('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3), ('keep_image_references', True, 3))
+                return re.sub(r'\n{3,}', '\n\n', convert(f'<html><body>{html}</body></html>', *recs)).rstrip()
+
+            # Links and headings containing blocks are a single line
+            self.assertEqual(md('a<a href="http://x.com"><p>b</p><p>c</p></a>d'), 'a\n\n[b c](http://x.com)\n\nd')
+            self.assertEqual(md('<h1><div>a</div><div>b</div></h1>'), '# a b')
+            self.assertEqual(md('<h2><a href="http://x.com"><div>a</div></a></h2>'), '## [a](http://x.com)')
+            # Links and images in pre blocks in tables are not escaped
+            self.assertIn(
+                r'| a\_b [l](http://x.com/a_b) ![i](a_b.png) |',
+                md('<table><tr><td><pre>a_b <a href="http://x.com/a_b">l</a> <img src="a_b.png" alt="i"></pre></td></tr></table>'),
+            )
+
+        def test_markdown_code_spans(self) -> None:
+            html = (
+                '<html><body>'
+                '<p>Run <code>echo `name`</code> here.</p>'
+                '<p><code>`left</code> and <code>right`</code></p>'
+                '<p><code>a`<span>`</span>b</code> or <code>`</code></p>'
+                '<p><b><code>x`y</code></b> and <code>a*b</code></p>'
+                '<p><code>a`b</code><code>c</code> or <code>`x`</code><code>y`</code></p>'
+                '<p><code>x<br/>a``b</code></p><p>Still a paragraph.</p>'
+                '<p><code>x&#x2028;a``b</code></p><p>After.</p>'
+                '<p><b><code><span style="display:none">skip</span></code></b>visible</p>'
+                '<p><code><span style="display:none">hidden</span></code><code>a`b</code></p>'
+                '<p>along <code> a`b </code> now.</p>'
+                '</body></html>'
+            )
+            text = convert(html, ('txt_output_formatting', 'markdown', 3))
+            self.assertEqual(
+                [line for line in text.splitlines() if line],
+                [
+                    'Run `` echo `name` `` here.',
+                    '`` `left `` and `` right` ``',
+                    '```a``b``` or `` ` ``',
+                    '**``x`y``** and `a*b`',
+                    '``a`b``<!-- -->`c` or `` `x` ``<!-- -->`` y` ``',
+                    '```x a``b```',
+                    'Still a paragraph.',
+                    '```x a``b```',
+                    'After.',
+                    'visible',
+                    '``a`b``',
+                    'along ``  a`b  `` now.',
+                ],
+            )
+
+            # A link inside a code span must not absorb the break before the span.
+            html = '<html><body><p>Before</p><code><a href="https://example.org/">x`y</a></code></body></html>'
+            text = convert(html, ('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3))
+            self.assertIn('Before\n\n``[x`y](https://example.org/)``', text)
+
+        def test_markdown_code_line_breaks(self) -> None:
+            def md(html: str) -> str:
+                return convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'markdown', 3))
+
+            self.assertIn('`a  \nb`', md('<p><code>a<br/>b</code></p>'))
+            for second_line in ('# b', '&gt; b', '---', '<br/>b'):
+                self.assertNotIn('\n', md(f'<p><code>a<br/>{second_line}</code></p>').strip())
+            # Code containing blocks cannot be a code span
+            self.assertIn('    one\n    two', md('<p>x</p><code><pre>one\ntwo</pre></code>'))
+            self.assertNotIn('`', md('<code><div>one</div><div>two</div></code>'))
+
+        def test_markdown_pre_blocks(self) -> None:
+            def md(html: str) -> str:
+                recs = (('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3), ('keep_image_references', True, 3))
+                return re.sub(r'\n{3,}', '\n\n', convert(f'<html><body>{html}</body></html>', *recs)).rstrip()
+
+            self.assertEqual(md('<pre>a<div>b</div>c<div>d</div><div><br/></div><div>e</div></pre>'), '    a\n    b\n    c\n    d\n\n    e')
+
+        def test_markdown_scene_breaks(self) -> None:
+            gap = 'style="margin-bottom: 4em"'
+            for html in (f'<blockquote><p {gap}>a</p></blockquote>b', f'<ul><li><p {gap}>a</p></li></ul>b'):
+                text = convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'markdown', 3))
+                self.assertIn('a\n\n\n\n', text)
+
+        def test_markdown_list_item_start(self) -> None:
+            def md(html: str) -> str:
+                recs = (('txt_output_formatting', 'markdown', 3), ('keep_links', True, 3), ('keep_image_references', True, 3))
+                return re.sub(r'\n{3,}', '\n\n', convert(f'<html><body>{html}</body></html>', *recs)).rstrip()
+
+            self.assertEqual(md('<ul><li><pre>a\n  b</pre></li></ul>'), '+   <!-- -->\n\n\t    a\n\t      b')
+            self.assertEqual(md('<ul><li><blockquote><p>a</p></blockquote></li></ul>'), '+ > a')
+            self.assertEqual(md('<ul><li><blockquote><p>a</p><p>b</p></blockquote></li></ul>'), '+ <!-- -->\n\n\t> a\n\t>\n\t> b')
+            self.assertEqual(md('<p>a<br/>===</p>'), 'a  \n&#61;==')
+
+        def test_markdown_ordered_list_numbers(self) -> None:
+            def md(html: str) -> str:
+                text = convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'markdown', 3))
+                return re.sub(r'\n{2,}', '\n', text).strip()
+
+            self.assertEqual(md('<ol start="5"><li>a</li><li>b</li></ol>'), '5. a\n6. b')
+            self.assertEqual(md('<ol start="0"><li>a</li></ol>'), '0. a')
+            self.assertEqual(md('<ol><li>a</li><li value="7">b</li><li>c</li></ol>'), '1. a\n<!-- -->\n7. b\n8. c')
+            self.assertEqual(md('<ol start="x"><li>a</li></ol>'), '1. a')
+            self.assertEqual(md('<ol start="-2"><li>a</li></ol>'), '1. a')
+            for start in ('+5', ' 5.', '5abc'):
+                self.assertEqual(md(f'<ol start="{start}"><li>a</li></ol>'), '5. a')
+            # Very large numbers are limited
+            self.assertEqual(md('<ol start="999999999"><li>a</li><li>b</li></ol>'), '99999. a\n<!-- -->\n99999. b')
+
+            # Reversed lists count down
+            self.assertEqual(md('<ol reversed=""><li>a</li><li>b</li></ol>'), '2. a\n<!-- -->\n1. b')
+            self.assertEqual(md('<ol reversed="" start="7"><li>a</li><li>b</li></ol>'), '7. a\n<!-- -->\n6. b')
+            self.assertEqual(
+                md('<ol reversed="" start="1"><li>a</li><li>b</li><li>c</li></ol>'),
+                '1. a\n<!-- -->\n0. b\n<!-- -->\n0. c',
+            )
+            self.assertEqual(md('<ol reversed=""><li style="display:none">h</li><li>a</li></ol>'), '1. a')
+
+        def test_markdown_nested_ordered_list_numbers(self) -> None:
+            def md(html: str) -> str:
+                text = convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'markdown', 3))
+                return re.sub(r'\n{3,}', '\n\n', text).strip()
+
+            self.assertEqual(md('<ul><li>a<ol start="5"><li>b</li><li>c</li></ol></li></ul>'), '+ a\n\n\t5. b\n\t6. c')
+            self.assertEqual(md('<ol><li>a<ol start="0"><li>b</li></ol></li></ol>'), '1. a\n\n\t0. b')
+            self.assertEqual(md('<ol><li>a<ol><li>b</li></ol></li></ol>'), '1. a\n\t1. b')
+            self.assertEqual(
+                md('<ol><li>a<ol><li>x</li><li value="7">y</li></ol></li><li>b</li></ol>'),
+                '1. a\n\t1. x\n\n\t<!-- -->\n\n\t7. y\n\n2. b',
+            )
+
+        def test_markdown_ordered_list_numbers_round_trip(self) -> None:
+            from calibre.ebooks.txt.processor import convert_markdown
+
+            text = convert(
+                '<html><body><ol start="5"><li>a<ol start="3"><li>b</li></ol></li><li value="9">c</li></ol></body></html>',
+                ('txt_output_formatting', 'markdown', 3),
+            )
+            for extensions in ((), ('sane_lists',)):
+                html = convert_markdown(text, extensions=extensions)
+                self.assertEqual(re.findall(r'<ol start="(\d+)">', html), ['5', '3', '9'])
+
+        def test_textile_text_after_comment(self) -> None:
+            html = '<html><body><p>a<!-- c --> *b* c</p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3))
+            self.assertIn('a == *b* c==', text)
+
+        def test_textile_text_after_hidden_element(self) -> None:
+            html = '<html><body><p>a<span style="display:none">h</span> *b* c</p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3))
+            self.assertIn('a == *b* c==', text)
+
+        def test_textile_markup_characters_in_text(self) -> None:
+            def textile(html: str) -> str:
+                return convert(f'<html><body>{html}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+
+            self.assertIn('== the __init__ method with **kwargs==', textile('<p>a<i>b</i> the __init__ method with **kwargs</p>'))
+            self.assertIn('my__var, 2**3 and 5%%.', textile('<p>my__var, 2**3 and 5%%.</p>'))
+            self.assertIn('[**Note*] text', textile('<p><b>*Note</b> text</p>'))
+            self.assertIn('"a":http://x.com/b__c', textile('<p><a href="http://x.com/b__c">a</a> d</p>'))
+
+        def test_textile_links_without_target(self) -> None:
+            html = '<html><body><p><a href="http://x.com">a</a> b <a href="#none">c</a> d <a href="#none">e</a>.</p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+            self.assertIn('"a":http://x.com b c d e.', text)
+
+        def test_textile_text_after_pre(self) -> None:
+            html = '<html><body><pre>def __init__(self):\n    return 2 ** 3</pre><p>a\nb</p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3))
+            self.assertIn('def __init__(self):\n    return 2 ** 3\n', text)
+            self.assertIn('a b', text)
+
+        def test_textile_unsmarten(self) -> None:
+            from html import unescape
+
+            from calibre.ebooks.textile import Textile
+            from calibre.ebooks.textile.unsmarten import unsmarten
+
+            html = '<html><body><p>À la carte, 5¢</p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3), ('unsmarten_punctuation', True, 3))
+            self.assertIn('{A`} la carte, 5{c|}', text)
+            chars = '¢£¥©®¼½¾×ßÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝàáâãäåæçèéêëìíîïðñòóôõöøùúûüýÿČčĎďĚěĹĺĽľŇňŒœŔŕŘřŜŝŠšŤťŮůŽž•₣₤₨€™♠♣♥♦'
+            for char in chars:
+                self.assertEqual(unescape(Textile().macros_only(unsmarten(char))), char)
+            # Macros are not expanded between < and >, their | must not split a table cell even there
+            self.assertIn('<td> x < &#162; > y </td>', Textile().textile('| x < {c|} > y |'))
+            self.assertIn('<td> x < &#162; > y </td>', Textile().textile('| x < {|c} > y |'))
+
+        def test_textile_angle_brackets(self) -> None:
+            html = (
+                '<html><body><p>&lt;a&gt; 1 &lt; 2</p><p><code>&lt;b&gt;</code> <code>c *&lt;d&gt;</code> &lt;/e&gt;</p>'
+                '<pre>&lt;f&gt;</pre><p><a href="http://x.com" title="&lt;g&gt;">&lt;h&gt;</a></p></body></html>'
+            )
+            text = convert(html, ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+            for expected in ('&lt;a> 1 < 2', '@<b>@ @c *<d>@ &lt;/e>', 'pre. <f>', '"&lt;h>(<g>)":http://x.com'):
+                self.assertIn(expected, text)
+
+        def test_textile_tags_after_markup(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            # The < of the tag is not an alignment marker
+            self.assertIn('<strong><code>x</code></strong>', Textile().textile('[*<code>x</code>*]'))
+            # Protected content does not stop the deleted text from being recognized
+            self.assertIn('<del><code>x</code></del>', Textile().textile('a [-<code><notextile>x</notextile></code>-]'))
+
+        def test_textile_code_and_entities(self) -> None:
+            from calibre import xml_replace_entities
+            from calibre.ebooks.textile import Textile
+
+            def textile(body: str, *recs: tuple[str, object, int]) -> str:
+                return convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), *recs)
+
+            def html(body: str, *recs: tuple[str, object, int]) -> str:
+                return Textile().textile(xml_replace_entities(textile(body, *recs)))
+
+            # Literal entity text
+            self.assertIn('a &amp;lt; &amp;copy; &amp;#60; b', html('<p>a &amp;lt; &amp;copy; &amp;#60; b</p>'))
+            self.assertIn('<code><notextile>&amp;copy;</notextile></code>', textile('<p><code>&amp;copy;</code></p>'))
+            self.assertIn('<pre>a &amp;copy;\n  \n  &lt;b></pre>', html('<pre>a &amp;copy;<br/><br/>  &lt;b&gt;</pre>'))
+
+            # Code that Textile would not recognize between @ characters
+            self.assertIn('word<code>&lt;y></code>s', html('<p>word<code>&lt;y&gt;</code>s</p>'))
+            self.assertIn('<strong><code>x</code></strong>', html('<p>a <b><code>x</code></b></p>'))
+            self.assertIn('<del><code>x</code></del>', html('<p>a <s><code>x</code></s></p>'))
+            self.assertIn('<td> <code>a|b</code></td>', html('<table><tr><td><code>a|b</code></td></tr></table>'))
+            self.assertIn('<code>a@b</code>', html('<p><code>a@b</code></p>'))
+            self.assertIn('@¢@ {c|}', textile('<p><code>¢</code> ¢</p>', ('unsmarten_punctuation', True, 3)))
+
+        def test_textile_links_next_to_text(self) -> None:
+            from html import unescape
+
+            from calibre.ebooks.textile import Textile
+
+            def textile(body: str) -> str:
+                return convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+
+            link = '<a href="http://x.com/y">a</a>'
+            # Brackets are only used when needed
+            self.assertIn('p. "a":http://x.com/y, b ("a":http://x.com/y).', textile(f'<p>{link}, b ({link}).</p>'))
+            self.assertIn('p. ["a":http://x.com/y]s b', textile(f'<p>{link}s b</p>'))
+            self.assertRegex(textile('<p><a href="#c">1</a><i id="c">b</i></p>'), r'\["1":#[^\]]+\]\[_')
+            for body in (
+                f'{link}s',
+                f'{link}; b',
+                f'{link}\u2014b',
+                f'{link}/b c',
+                f'{link}{link}',
+                f'{link}<b>b</b>',
+                f'{link}<sup>1</sup>',
+                f'<i>{link}</i> b',
+                f'<b>b</b>/c {link}',
+                '<a href="http://x.com/y(z)">a</a>) b',
+                '<a href="http://x.com/y." title="t">a</a> b',
+            ):
+                html = Textile().textile(textile(f'<p>{body}</p>'))
+                with self.subTest(body=body, html=html):
+                    self.assertEqual(re.findall(r'href="([^"]+)"', html), re.findall(r'href="([^"]+)"', body))
+                    self.assertEqual(''.join(unescape(re.sub(r'<[^>]+>', '', html)).split()), ''.join(re.sub(r'<[^>]+>', '', body).split()))
+
+        def test_textile_links_and_quoted_text(self) -> None:
+            def textile(body: str) -> str:
+                return convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+
+            a, b = '<a href="http://x.com/a">a</a>', '<a href="http://x.com/b">b</a>'
+            self.assertIn('p. "a":http://x.com/a "c": d "b":http://x.com/b', textile(f'<p>{a} "c": d {b}</p>'))
+            text = textile(f'<p>{a}</p><p>"c": d</p><p>{b}</p>')
+            self.assertIn('p. "a":http://x.com/a\n', text)
+            self.assertIn('p. "b":http://x.com/b', text)
+            # Nested links, possible in XHTML, keep the quotes of both
+            self.assertIn('"c "a":http://x.com/a d":http://x.com/o', textile(f'<div><a href="http://x.com/o">c {a} d</a></div>'))
+            # Link syntax is literal in code, so no brackets are added
+            self.assertIn('@"a":http://x.com/a@', textile(f'<p><code>{a}</code></p>'))
+            self.assertIn('"a":http://x.com/as', textile(f'<pre>{a}s</pre>'))
+
+        def test_textile_styled_text_and_quotes_in_links(self) -> None:
+            from calibre import xml_replace_entities
+            from calibre.ebooks.textile import Textile
+
+            # The text of a link and its expected HTML
+            cases = (
+                ('a <b>b</b> c', 'a <strong>b</strong> c'),
+                ('<b>a</b>', '<strong>a</strong>'),
+                ('a<b>b</b>c', 'a<strong>b</strong>c'),
+                ('<i>a</i>b', '<em>a</em>b'),
+                ('<b><i>a</i>b</b>', '<strong><em>a</em>b</strong>'),
+                ('a "b"', 'a &#8220;b&#8221;'),
+                ('<b>"a" b</b>', '<strong>&#8220;a&#8221; b</strong>'),
+                ('<code>a "b"</code> "c"', '<code>a "b"</code> &#8220;c&#8221;'),
+            )
+            # A single conversion for all the cases, as conversions are slow
+            body = ''.join(f'<p><a href="http://x.com/{i}">{text}</a> d</p>' for i, (text, _) in enumerate(cases))
+            body += '<p><a href="http://x.com/t" title="a &quot;b&quot; c">d</a></p>'
+            txt = convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+            # Brackets are only used when needed
+            self.assertIn('"a *b* c":http://x.com/0', txt)
+            self.assertIn('"*a*":http://x.com/1', txt)
+            html = Textile().textile(xml_replace_entities(txt))
+            for i, (text, expected) in enumerate(cases):
+                with self.subTest(text=text):
+                    self.assertIn(f'<a href="http://x.com/{i}">{expected}</a> d', html)
+            self.assertIn('<a href="http://x.com/t" title="a &#34;b&#34; c">d</a>', html)
+
+        def test_textile_quotes_in_image_alt_text(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            html = Textile().textile('!a.png(b "c" d)!')
+            self.assertIn('title="b &#34;c&#34; d" alt="b &#34;c&#34; d"', html)
+
+        def test_textile_link_aliases(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            for alias in ('x', '_x', '-x', 'x_'):
+                html = Textile().textile(f'[{alias}]http://x.com/\n\n"a":{alias}')
+                self.assertEqual(re.findall(r'href="([^"]+)"', html), ['http://x.com/'], alias)
+            for markup in ('*b*', '_b_', '**b**'):
+                self.assertIn('/c', Textile().textile(f'[{markup}]/c'), markup)
+
+        def test_textile_super_and_sub_scripts(self) -> None:
+            from html import unescape
+
+            from calibre.ebooks.textile import Textile
+
+            def textile(body: str) -> str:
+                return convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+
+            # Brackets are only used when needed
+            self.assertIn('p. x ^2^, (~a b~) H[~2~]O', textile('<p>x <sup>2</sup>, (<sub>a b</sub>) H<sub>2</sub>O</p>'))
+            # Markup is literal in code, so no brackets are added
+            self.assertIn('@x^2^@', textile('<p><code>x<sup>2</sup></code></p>'))
+            link = '<a href="http://x.com/y">1</a>'
+            for body in (
+                'a<sup>b c</sup> d',
+                '<sup>n+1</sup>b',
+                f'a<sup>{link}</sup> b',
+                f'a<sup>{link}</sup>.',
+                'a<sup><b>b</b></sup> c',
+                'a <sub><i>b</i></sub>, c',
+                'a<sup> 1 </sup>b',
+                '<b>a</b><sup>2</sup>',
+                '<i><sup>1</sup> a</i>',
+                '<i><b>b</b> a</i>',
+                '<b><sup>[2]</sup></b>',
+                'a<sup>2</sup><sub>3</sub>b',
+                'a<sup>b<sup>c</sup></sup> d',
+                'a<sub><sub>b</sub> c</sub>',
+                'a<sup>[note]</sup>^ d',
+                'a<sup>b^c</sup> d',
+                'a ^&gt;b c<sup>:%</sup>',
+            ):
+                html = Textile().textile(textile(f'<p>{body}</p>'))
+                with self.subTest(body=body, html=html):
+                    for tag in ('sup', 'sub', 'a'):
+                        pat = rf'<{tag}\b[^>]*>(.*?)</{tag}>'
+                        actual, expected = ([re.sub(r'<[^>]+>', '', x).strip() for x in re.findall(pat, h)] for h in (html, body))
+                        self.assertEqual(actual, expected)
+                    actual, expected = (''.join(unescape(re.sub(r'<[^>]+>', '', h)).split()) for h in (html, body))
+                    self.assertEqual(actual, expected)
+
+        def test_textile_colors_and_anchors(self) -> None:
+            def textile(body: str) -> str:
+                recs = (('txt_output_formatting', 'textile', 3), ('keep_links', True, 3), ('keep_color', True, 3))
+                return convert(f'<html><body>{body}</body></html>', *recs).strip()
+
+            red = 'style="color: red"'
+            for html, expected in (
+                (f'<p>a <span {red}>b</span>, c</p>', 'a %{color:red;}b%, c'),
+                (f'<p><span {red}>O</span>nce</p>', '[%{color:red;}O%]nce'),
+                (f'<p>a <span {red}>b </span>c</p>', 'a %{color:red;}b% c'),
+                (f'<p>a <span {red}>b<br/>c</span></p>', 'a %{color:red;}b%\n%{color:red;}c%'),
+                (f'<p><b {red}>a<br/>b</b></p>', '[*{color:red;}a*]\n[*{color:red;}b*]'),
+                (f'<p><small {red}>a</small> b</p>', '%{color:red;}a% b'),
+                (f'<p><span {red}>a <span style="color: blue">b</span></span></p>', '<span style="color:red;">a [%{color:blue;}b%]</span>'),
+                (f'<p><code>a <span {red}>b</span></code></p>', '@a b@'),
+                (f'<pre>a <span {red}>b</span></pre>', 'pre. a b'),
+                ('<p>a<a name="x">b</a>c</p>', 'abc'),
+            ):
+                with self.subTest(html=html):
+                    self.assertEqual(textile(html).removeprefix('p. '), expected)
+            from calibre.ebooks.textile import Textile
+
+            for html, expected in (
+                (f'<p><span {red}><code>x<br/>z</code></span></p>', '<span style="color:red;"><code>x\nz</code></span>'),
+                ('<p><b><code>x<br/>z</code></b></p>', '<strong><code>x\nz</code></strong>'),
+                (f'<p><span {red}>%off%</span></p>', '<span style="color:red;">&#37;off&#37;</span>'),
+                ('<p>a<a name="x">b</a>[1]</p>', 'ab&#91;1]'),
+                ('<p>a[2] [3]</p>', 'a&#91;2] [3]'),
+            ):
+                with self.subTest(html=html):
+                    self.assertIn(expected, Textile().textile(textile(html)))
+            text = textile('<p>a<span id="x">b</span>c<a id="y"></a>d <a href="#x">e</a> <a href="#y">f</a></p>')
+            self.assertRegex(text, r'a\[%\(#[^)]+\)b%\]c<span id="[^"]+"></span>d ')
+
+        def test_textile_white_space_in_styles(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            def textile(body: str) -> str:
+                return convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+
+            self.assertIn('p. *Note* a _b_ c', textile('<p><b>Note </b>a<i> b </i>c</p>'))
+            self.assertIn('p. a b', textile('<p>a<b> </b>b</p>'))
+            for body, expected in (
+                ('<b>a </b>b', '<strong>a</strong> b'),
+                ('a<u> b</u>', 'a <ins>b</ins>'),
+                ('a <s>b </s>c', 'a <del>b</del> c'),
+                ('<b>a&#160;</b>b', '<strong>a</strong>\xa0b'),
+                ('<b><i>a </i></b>b', '<strong><em>a</em></strong> b'),
+                ('<b>a <i>b </i></b>c', '<strong>a <em>b</em></strong> c'),
+                ('<b>a <i> </i></b>c', '<strong>a</strong> c'),
+                ('<b>a<br/></b>b', '<strong>a</strong><br />b'),
+                ('<b><i>a <br/></i>b</b>', '<strong><em>a</em></strong><br /><strong>b</strong>'),
+                ('<a href="http://x.com/y"><b>a </b>b</a>', '<a href="http://x.com/y"><strong>a</strong> b</a>'),
+            ):
+                with self.subTest(body=body):
+                    self.assertIn(expected, re.sub(r' {2,}', ' ', Textile().textile(textile(f'<p>{body}</p>'))))
+
+        def test_textile_styled_lines(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            def html(body: str) -> str:
+                txt = convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3))
+                return re.sub(r'>[ \t\n]+<', '><', Textile().textile(txt))
+
+            for body, expected in (
+                # Indentation after a line break is kept
+                ('<p><i>a<br/>&#160;&#160;b</i></p>', '<em>a</em><br />\xa0\xa0<em>b</em>'),
+                ('<p><i>a&#160;<br/>&#8195;b</i></p>', '<em>a</em>\xa0<br />\u2003<em>b</em>'),
+                ('<p>a<br/>&#160;&#160;b</p>', 'a<br />\xa0\xa0b'),
+                ('<pre><b>a<br/>    <i>b</i></b></pre>', '<pre>a\n    b\n</pre>'),
+                # Lines with no text get no markers
+                ('<p><i>a<br/><br/>b</i></p>', '<p><em>a</em></p><p><em>b</em></p>'),
+                ('<p><b><i>a <br/> </i> <br/> c</b></p>', '<p><strong><em>a</em></strong></p><p><strong>c</strong></p>'),
+                # The markers follow the prefix of the block
+                ('<ul><li style="font-weight:bold"> a </li></ul>', '<li><strong>a</strong></li>'),
+                ('<blockquote style="font-style:italic">a</blockquote>', '<em>a</em></p></blockquote>'),
+                ('<table><tr><td style="font-weight:bold"> a </td></tr></table>', '<td><strong>a</strong></td>'),
+                ('<table><tr style="font-weight:bold"><td>a</td><td>b</td></tr></table>', '<td><strong>a</strong></td><td><strong>b</strong></td>'),
+            ):
+                with self.subTest(body=body):
+                    self.assertIn(expected, html(f'{body}'))
+
+        def test_textile_blocks(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            def html(body: str) -> str:
+                txt = convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+                return re.sub(r'>[ \t\n]+<', '><', Textile().textile(txt)).strip()
+
+            for body, expected in (
+                # No literal block prefixes or bullets
+                ('<p><br/>x</p>', '<p>x</p>'),
+                ('<p></p><p>x</p>', '<p></p><p>x</p>'),
+                ('<ul><li></li><li>b</li></ul>', '<ul><li>\xa0</li><li>b</li></ul>'),
+                ('<ol><li><p>a</p></li><li><div><p>b</p></div></li></ol>', '<ol><li>a</li><li>b</li></ol>'),
+                ('<blockquote><p>a</p></blockquote>', '<blockquote><p>a</p></blockquote>'),
+                # Styled elements that contain blocks
+                ('<div style="font-weight:bold"><p>a</p><p>b</p></div>', '<p><strong>a</strong></p><p><strong>b</strong></p>'),
+                ('<blockquote style="font-style:italic"><p>a</p></blockquote>', '<blockquote><p><em>a</em></p></blockquote>'),
+                ('<ul><li style="font-weight:bold"><p>a</p></li></ul>', '<ul><li><strong>a</strong></li></ul>'),
+                ('<b><div>a</div>tail</b>', '<p><strong>a</strong><br /><strong>tail</strong></p>'),
+                # Adjacent styles
+                ('<p><i>a</i><i><b>b&#160;</b>c</i></p>', '<p><em>a<strong>b</strong>\xa0c</em></p>'),
+                ('<p><s>a<b> b<br/>c</b></s></p>', '<p><del>a <strong>b</strong></del><br /><del><strong>c</strong></del></p>'),
+                # Empty elements and links
+                ('<p>a</p><h2><br/></h2><p>b</p>', '<p>a</p><h2></h2><p>b</p>'),
+                ('<p>a</p><blockquote></blockquote>', '<p>a</p><blockquote><p>\xa0</p></blockquote>'),
+                ('<p>a</p><p></p>', '<p>a</p>'),
+                ('<ul><li><p></p></li></ul>', '<ul><li>\xa0</li></ul>'),
+                ('<p><b><a href="http://x.com/"><br/></a></b>x</p>', '<p>x</p>'),
+                # A block after loose text, and a <div> starting with a block
+                ('a<p>b</p>', '<p>a</p><p>b</p>'),
+                ('<div><div><p>a</p></div></div>', '<p>a</p>'),
+                # A line break in the text of a link
+                ('<p><b><a href="http://x.com/">a<br/>b</a></b></p>', '<p><strong><a href="http://x.com/">a b</a></strong></p>'),
+                # Indentation after a blank line
+                ('<p>a<br/><br/>&#160;&#160;b</p>', '<p>a</p><p>\xa0\xa0b</p>'),
+            ):
+                with self.subTest(body=body):
+                    self.assertEqual(html(body), expected)
+
+        def test_textile_tables(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            def html(body: str) -> str:
+                txt = convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3))
+                return re.sub(r'>[ \t\n]+<', '><', Textile().textile(txt)).strip()
+
+            def table(*rows: str) -> str:
+                return '<table>' + ''.join(f'<tr>{row}</tr>' for row in rows) + '</table>'
+
+            for body, expected in (
+                # A cell is a single line
+                (table('<td><p>a</p><p>b</p></td><td><div>c</div></td>'), table('<td>a<br />b</td><td>c</td>')),
+                (table('<td>a<br/>b</td><td><ol><li>c</li><li>d</li></ol></td>'), table('<td>a<br />b</td><td>1. c<br />2. d</td>')),
+                (table('<td><b>a<br/>b</b></td>'), table('<td><strong>a</strong><br /><strong>b</strong></td>')),
+                # | does not split cells
+                (table('<td>a|b</td><td><code>c|d</code></td>'), table('<td>a<span></span>|b</td><td><code>c|d</code></td>')),
+                # White space, empty rows and empty tables
+                ('<table>\n <tbody>\n  <tr>\n   <td>a</td>\n   <td>b</td>\n  </tr>\n  <tr></tr>\n </tbody>\n</table>', table('<td>a</td><td>b</td>')),
+                ('<table></table><p>a</p>', '<p>a</p>'),
+                # Captions and loose text around a table
+                ('<table><caption>a</caption><tr><td>b</td></tr></table>', '<p style="text-align:center;">a</p>' + table('<td>b</td>')),
+                (f'a{table("<td>b</td>")}c', '<p>a</p>' + table('<td>b</td>') + '<p>c</p>'),
+                # Text that looks like the attributes of a cell
+                (table('<td>(a). b</td>'), table('<td>(a). b</td>')),
+                # Tables that Textile cannot express are written as paragraphs
+                (table(f'<td>{table("<td>a</td>")}</td><td>b</td>'), table('<td>a</td>') + '<p>b</p>'),
+                (f'<ul><li>a{table("<td>b</td>")}</li></ul>', '<ul><li>a</li></ul><p>b</p>'),
+                (table('a<td>b</td>'), '<p>a</p><p>b</p>'),
+            ):
+                with self.subTest(body=body):
+                    self.assertEqual(html(body), expected)
+
+        def test_textile_text_like_attributes(self) -> None:
+            from html import escape, unescape
+
+            from calibre.ebooks.textile import Textile
+
+            def visible_text(body: str) -> str:
+                txt = convert(f'<html><body>{body}</body></html>', ('txt_output_formatting', 'textile', 3), ('keep_links', True, 3))
+                return unescape(re.sub(r'</?[a-z][^<>]*>', '', Textile().textile(txt))).strip()
+
+            for text in ('(a). Item', '(1)-(3)', '(see), then', '[Note]: x', ':a b', '=5', '>10'):
+                for template in ('<b>{}</b>', '<i>{}</i>', '<u>{}</u>', '<sup>{}</sup>', '<cite>{}</cite>', '<a href="http://x.com/">{}</a>'):
+                    with self.subTest(text=text, template=template):
+                        self.assertEqual(visible_text(f'<p>{template.format(escape(text, quote=False))}</p>'), text)
+            # Links, where the text can also be read as a title, and table cells
+            for body, text in (
+                ('<p><a href="http://x.com/">(1) Introduction</a></p>', '(1) Introduction'),
+                ('<p><a href="http://x.com/">Chapter (1)</a></p>', 'Chapter (1)'),
+                ('<p><a href="http://x.com/"><b>Chapter (1)</b></a></p>', 'Chapter (1)'),
+                ('<table><tr><td>. . .</td></tr></table>', '. . .'),
+                ('<table><tr><td>_a</td></tr></table>', '_a'),
+            ):
+                with self.subTest(body=body):
+                    self.assertEqual(visible_text(body), text)
+            # Nothing is added where Textile keeps the text
+            txt = convert('<html><body><p>(a). b <b>(a) c</b></p></body></html>', ('txt_output_formatting', 'textile', 3))
+            self.assertIn('p. (a). b [*(a) c*]', txt)
+
+        def test_textile_images_and_line_breaks_in_scripts(self) -> None:
+            from calibre.ebooks.textile import Textile
+
+            html = '<html><body><p>a<sup><img src="x.png"></sup> b<sub>c<br>d</sub></p></body></html>'
+            text = convert(html, ('txt_output_formatting', 'textile', 3), ('keep_image_references', True, 3))
+            html = Textile().textile(text)
+            self.assertRegex(html, r'a<sup><img [^>]*/></sup> b<sub>c<br />d</sub>')
 
         def test_textile_image_alt(self) -> None:
             html = '<html><body><p>Before <img src="x.png" alt="red square"> after.</p></body></html>'

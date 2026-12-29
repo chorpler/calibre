@@ -11,6 +11,7 @@ from calibre.utils.html2text import html2text
 
 if TYPE_CHECKING:
     import unittest
+    from collections.abc import Callable
 
 # Hackish - ignoring sentences ending or beginning in numbers to avoid
 # confusion with decimal points.
@@ -139,13 +140,104 @@ def merge_comments(one: str | bytes | None, two: str | bytes | None) -> str:
     return comments_to_html(one) + '\n\n' + comments_to_html(two)
 
 
+# The elements and attributes that are allowed to remain in sanitized comments
+safe_tags = {
+    'a': ('href', 'title'),
+    'img': ('src', 'alt', 'title'),
+    'ol': ('start',),
+    **dict.fromkeys(('b', 'blockquote', 'br', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'li', 'p'), ()),
+    **dict.fromkeys(('pre', 's', 'span', 'strong', 'sub', 'sup', 'u', 'ul'), ()),
+}
+# The elements that are removed along with their contents. All other unknown
+# elements are replaced by their contents.
+unsafe_content_tags = frozenset('embed iframe math noembed noframes noscript object script style svg template textarea title xmp'.split())
+safe_url_schemes = frozenset(('calibre', 'data', 'ftp', 'http', 'https', 'mailto'))
+
+
+def is_safe_url(url: str, is_link: bool = True) -> bool:
+    # Browsers ignore whitespace and control characters in URL schemes
+    match = re.match(r'([a-z][a-z0-9+.-]*):', re.sub(r'[\x00-\x20]+', '', url), flags=re.IGNORECASE)
+    if match is None:
+        return True  # relative URL
+    scheme = match.group(1).lower()
+    # data: URLs are only safe as image sources, not as link targets
+    return scheme in safe_url_schemes and not (is_link and scheme == 'data')
+
+
+def filter_html(
+    html: str,
+    remove_tags: frozenset[str],
+    keep_tag: Callable[[str], bool],
+    keep_attribute: Callable[[str, str, str], bool],
+) -> str:
+    """
+    Parse the HTML fragment, filter it and serialize it again. Elements in
+    remove_tags are removed along with their contents, other elements for which
+    keep_tag() returns False are replaced by their contents and attributes are
+    removed if keep_attribute(tag, name, value) returns False.
+    """
+    from html5_parser import parse
+    from lxml.html import tostring
+
+    root = parse(f'<body>{html}', treebuilder='lxml_html', namespace_elements=False, sanitize_names=True)
+    body = root.find('body')
+    assert body is not None  # the HTML5 parsing algorithm always creates a <body>
+    # Process descendants before their ancestors
+    for elem in reversed(tuple(body.iterdescendants())):
+        # The tag of comments and processing instructions is not a string
+        if not isinstance(elem.tag, str) or elem.tag in remove_tags:
+            elem.drop_tree()
+            continue
+        if not keep_tag(elem.tag):
+            elem.drop_tag()
+            continue
+        for name, value in elem.items():
+            if not keep_attribute(elem.tag, name, value):
+                del elem.attrib[name]
+    # Serialize only the contents of <body>, not the <body> tag itself
+    ans = prepare_string_for_xml(body.text or '') + ''.join(tostring(child, encoding='unicode') for child in body)
+    return ans.strip()
+
+
+def remove_active_content(html: str) -> str:
+    "Remove everything except a small set of inert elements and attributes from the HTML fragment"
+
+    def keep_attribute(tag: str, name: str, value: str) -> bool:
+        return name in safe_tags[tag] and (name not in ('href', 'src') or is_safe_url(value, name == 'href'))
+
+    return filter_html(html, unsafe_content_tags, safe_tags.__contains__, keep_attribute)
+
+
+# The elements that are removed along with their contents by remove_scripts()
+script_tags = frozenset('applet base embed frame frameset iframe link math meta noembed noframes noscript object plaintext script svg template xmp'.split())
+url_attributes = frozenset('action background cite data formaction href longdesc lowsrc poster src srcset'.split())
+image_url_attributes = frozenset(('background', 'poster', 'src', 'srcset'))
+
+
+def remove_scripts(html: str) -> str:
+    """
+    Remove scripts, event handlers and unsafe URLs from the HTML fragment,
+    preserving all other formatting.
+    """
+
+    def keep_attribute(tag: str, name: str, value: str) -> bool:
+        # xmlns would change the meaning of elements when parsed as XML. Note
+        # that namespace prefixes are already removed by the parser.
+        if name.startswith(('on', 'xmlns')):
+            return False
+        return name not in url_attributes or is_safe_url(value, name not in image_url_attributes)
+
+    return filter_html(html, script_tags, lambda tag: True, keep_attribute)
+
+
 def sanitize_comments_html(html: str) -> str:
     from markdown import Markdown
 
     text = html2text(html, single_line_break=False)
     md = Markdown()
-    html = md.convert(text)
-    return html
+    # html2text decodes entities and Markdown passes through raw HTML, so the
+    # output of Markdown must be sanitized
+    return remove_active_content(md.convert(text))
 
 
 def comments_as_markdown(x: str | None) -> str:
@@ -168,5 +260,35 @@ def find_tests() -> unittest.TestSuite:
                     pass  # new lxml + old Beautiful soup == deprecation warning
                 else:
                     self.assertEqual(cval, val)
+
+        def test_sanitize_comments_html(self) -> None:
+            for src, expected in {
+                '&lt;script&gt;alert(1)&lt;/script&gt;a': '<p>a</p>',
+                '<p>&lt;img src=x onerror=alert(1)&gt;</p>': '<p><img src="x"></p>',
+                '<p>&lt;x onclick=alert(1)&gt;a&lt;/x&gt;</p>': '<p>a</p>',
+                '<p>&lt;svg onload=alert(1)&gt;&lt;/svg&gt;&lt;!--b--&gt;a</p>': '<p>a</p>',
+                '<p>&lt;body onload=alert(1)&gt;a</p>': 'a',
+                '<a href="javascript:alert(1)">a</a>': '<p><a>a</a></p>',
+                '[a](JavaScript:alert(1))': '<p><a>a</a></p>',
+                '&lt;a href="java&amp;#9;script:alert(1)"&gt;a&lt;/a&gt;': '<p><a>a</a></p>',
+                '<a href="data:text/html,x">a</a>': '<p><a>a</a></p>',
+                '<p><b>a</b> &amp; <a href="https://a.com/?b=1&amp;c=2">d</a></p>': '<p><strong>a</strong> &amp; <a href="https://a.com/?b=1&amp;c=2">d</a></p>',
+            }.items():
+                self.assertEqual(sanitize_comments_html(src), expected, src)
+
+        def test_remove_scripts(self) -> None:
+            formatting = '<div class="a" style="color: red"><table><tbody><tr><td><font size="2">a</font></td></tr></tbody></table></div>'
+            for src, expected in {
+                formatting: formatting,
+                '<style>p { color: red }</style><p>a</p>': '<style>p { color: red }</style><p>a</p>',
+                '<p>a<script>b</script><!--c--><iframe></iframe><svg onload="d"></svg></p>': '<p>a</p>',
+                '<p OnClick="a" onload="b">c</p><img src="x" onerror="d">': '<p>c</p><img src="x">',
+                '<a href=" JavaScript:a">b</a><a href="java&#9;script:a">c</a>': '<a>b</a><a>c</a>',
+                '<form action="javascript:a"><button formaction="vbscript:b">c</button></form>': '<form><button>c</button></form>',
+                '<img src="data:image/png;base64,a"><a href="data:text/html,b">c</a>': '<img src="data:image/png;base64,a"><a>c</a>',
+                '<x:script xmlns:x="http://www.w3.org/1999/xhtml">a</x:script>': '<x_script>a</x_script>',
+                '<p xmlns="http://www.w3.org/2000/svg">a</p>': '<p>a</p>',
+            }.items():
+                self.assertEqual(remove_scripts(src), expected, src)
 
     return unittest.defaultTestLoader.loadTestsFromTestCase(Test)

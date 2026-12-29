@@ -8,8 +8,9 @@ import unittest
 from io import BytesIO
 from time import time
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
-from calibre.db.tests.base import BaseTest
+from calibre.db.tests.base import BaseTest, days_later
 from calibre.utils.date import local_tz, utc_tz
 from calibre.utils.localization import calibre_langcode_to_name
 from calibre.utils.search_query_parser import ParseException
@@ -193,6 +194,19 @@ class ReadingTest(BaseTest):
         with Tweak('gui_pubdate_display_format', 'MMM'), Tweak('sort_dates_using_visible_fields', True):
             c2 = self.init_cache()
             ae([3, 2, 1], c2.multisort([('pubdate', True)]))
+        # A leap day must sort when the visible format has no year
+        ae(cache.set_field('pubdate', {1: p('2024-2-29'), 2: p('2023-3-1'), 3: p('2022-1-3')}), {1, 2, 3})
+        with Tweak('gui_pubdate_display_format', 'd MMM'), Tweak('sort_dates_using_visible_fields', True):
+            c2 = self.init_cache()
+            ae([3, 1, 2], c2.multisort([('pubdate', True)]))
+        # Books with no date must sort first, on either side of UTC
+        ae(cache.set_field('pubdate', {1: p('2022-1-1'), 2: None, 3: p('2023-12-31')}), {1, 2, 3})
+        for offset in (-5, 5):
+            tz = datetime.timezone(datetime.timedelta(hours=offset))
+            for fmt in ('d MMM', 'hh:mm'):
+                with patch('calibre.utils.date.local_tz', tz), Tweak('gui_pubdate_display_format', fmt), Tweak('sort_dates_using_visible_fields', True):
+                    c2 = self.init_cache()
+                    self.assertEqual(2, c2.multisort([('pubdate', True)])[0], f'{fmt} UTC{offset:+}')
 
         # Test bool sorting when not tristate
         cache.set_pref('bools_are_tristate', False)
@@ -266,6 +280,71 @@ class ReadingTest(BaseTest):
             self.compare_metadata(mi, rmi, exclude='format_metadata has_cover formats id pages'.split())
             rmi = json_loads(json_dumps(mi))
             self.compare_metadata(mi, rmi, exclude='format_metadata has_cover formats id pages'.split())
+
+    # }}}
+
+    def test_number_format(self) -> None:  # {{{
+        "Test that number formats, which can come from untrusted sources, can only format the value itself"
+        from calibre.ebooks.metadata.book.base import Metadata
+
+        def formatted(number_format: str, value: float | str) -> str | None:
+            mi = Metadata('title')
+            mi.set_user_metadata('#x', {'datatype': 'float', 'name': 'x', 'is_multiple': {}, 'display': {'number_format': number_format}, '#value#': value})
+            return mi.format_field('#x')[1]
+
+        for number_format, expected in (('{}', '1234.5'), ('{0:.2f}', '1234.50'), ('${:,.2f}', '$1,234.50'), ('{{{0!s}}}', '{1234.5}')):
+            self.assertEqual(formatted(number_format, 1234.5), expected, number_format)
+        for number_format in (
+            '{0.real}',
+            '{.__class__}',
+            '{0[0]}',
+            '{x}',
+            '{1}',
+            '{0:{0.real}}',
+            '{:{.__class__}}',
+            '{0} {0.real}',
+            '{',
+            '{0:101}',
+            '{0:.101f}',
+            '{0:0>1000000000}',
+            '{0:\u0661\u0660\u0660\u0660}',  # non-ASCII digits are accepted by str.format()
+            '{0}' * 100,
+        ):
+            self.assertEqual(formatted(number_format, 1234.5), '1234.5', number_format)
+        self.assertEqual(formatted('{0:0100.2f}', 1.5), f'{1.5:0100.2f}')
+        # Only numbers are formatted, not, for example, nested records
+        self.assertEqual(formatted('<{0}>', 'x'), 'x')
+
+    # }}}
+
+    def test_template_number_format_limits(self) -> None:  # {{{
+        "Test that templates cannot use format strings to access attributes or use up memory"
+        from calibre.ebooks.metadata.book.base import Metadata
+        from calibre.ebooks.metadata.book.formatter import SafeFormat
+
+        mi = Metadata('A title')
+        mi.rating = 8
+
+        def evaluate(template: str) -> str:
+            return SafeFormat().safe_format(template, mi, 'ERROR', mi)
+
+        self.assertEqual(evaluate("program: format_number(1234.5, '{0:,.2f}')"), '1,234.50')
+        self.assertEqual(evaluate("program: format_number(5, '05d')"), '00005')
+        self.assertEqual(evaluate('{title:.5000}'), 'A title')  # only truncates
+        # Templates allow wider and longer formats than columns
+        self.assertEqual(len(evaluate("program: format_number(1, '{0:x>150}')")), 150)
+        self.assertIn('x' * 500, evaluate(f"program: format_number(1, '{'x' * 500}{{0}}')"))
+        for fmt in ('{0.__class__}', '{0:x>400000000}', '{0:.400000000f}', '{0:x>1001}', '{0:{0}}', '{0}' * 700):
+            self.assertEqual(evaluate(f"program: format_number(1, '{fmt}')"), '', fmt)
+        for template in (
+            '{title:x>400000000}',
+            '{title:0400000000}',
+            "program: template('[[title:>400000000]]')",
+            '{title:\u0664\u0660\u0660\u0660\u0660}',
+            '{rating:.400000000f}',
+        ):
+            self.assertIn('Invalid format specification', evaluate(template), template)
+        self.assertEqual(len(evaluate('{title:x>1000}')), 1000)
 
     # }}}
 
@@ -1184,6 +1263,9 @@ class ReadingTest(BaseTest):
         self.assertFalse(_match('..x', ('a.x',), ACCENT_MATCH))
         self.assertTrue(_match('..x', ('a..x',), ACCENT_MATCH))
         self.assertTrue(_match('..military', ('history.military.wwii',), EQUALS_MATCH))
+        self.assertTrue(_match('..military', ('Fiction', 'History.Military.WWII'), EQUALS_MATCH))
+        self.assertTrue(_match('..military', ('A', 'History / Military / WWII'), EQUALS_MATCH, hierarchy_separator='/'))
+        self.assertFalse(_match('..military', ('Fiction', 'History.MilitaryHistory'), EQUALS_MATCH))
 
         # regular expressions see the original case so that inline groups can disable IGNORECASE
         self.assertTrue(_match('^alpha$', ('Alpha',), REGEXP_MATCH))
@@ -1253,6 +1335,106 @@ class ReadingTest(BaseTest):
         cache.search('', 'title:=xxx').add(1)
         test(True, {3}, 'title:=xxx')
         test(True, {3}, '', 'title:=xxx', num=1)
+
+    # }}}
+
+    def test_caches_expire_when_day_changes(self) -> None:  # {{{
+        "Test that nothing computed from the current date is used on a later day"
+        cache = self.init_cache()
+        cache.create_custom_column('cvl', 'CVL', 'composite', False, display={'composite_template': '{virtual_libraries}'})
+        cache.close()
+        cache = self.init_cache()
+        now = datetime.datetime.now(local_tz)
+        old = now - datetime.timedelta(days=30)
+        cache.set_field('timestamp', {1: now, 2: old, 3: old})
+        cache.set_field('pubdate', {1: now, 2: old, 3: old})
+        cache.set_pref('grouped_search_make_user_categories', ['added'])
+        cache.set_pref('grouped_search_terms', {'added': ['title', 'date'], 'tmpl': ['title', 'template']})
+        cache.set_pref('virtual_libraries', {'New': 'date:today'})
+        cache.saved_search_add('new', 'date:today')
+        queries = 'date:today', 'date:>7daysago', 'pubdate:today', 'added:today', '@added:today', 'search:"=new"', 'vl:New', '#cvl:=New'
+
+        def check(books: set[int], vls: tuple[str, ...]) -> None:
+            # Twice, so that the second time the cached values are used
+            for _ in range(2):
+                for query in queries:
+                    with self.subTest(query=query, books=books):
+                        self.assertEqual(books, cache.search(query))
+                        self.assertEqual(books, cache.search('', query))
+                self.assertEqual(books, cache.books_in_virtual_library('New'))
+                self.assertEqual(vls, cache.virtual_libraries_for_books((1,))[1])
+                self.assertEqual(', '.join(vls), cache.field_for('#cvl', 1))
+
+        check({1}, ('New',))
+        self.assertTrue(set(queries).issubset(cache._search_api.current_cache().item_map))
+        with days_later(10):
+            check(set(), ())
+        # The clock going backwards is also a change of day
+        check({1}, ('New',))
+
+        # Each cache notices the change of day even when it is the first one used
+        for days, func, expected in (
+            (20, lambda: cache.virtual_libraries_for_books((1,))[1], ()),
+            (30, lambda: cache.field_for('#cvl', 1), ''),
+            (40, lambda: cache.get_proxy_metadata(1).get('#cvl'), ''),
+            (50, lambda: list(cache.multisort([('#cvl', True), ('id', True)])), [1, 2, 3]),
+        ):
+            check({1}, ('New',))
+            with days_later(days), self.subTest(days=days):
+                self.assertEqual(expected, func())
+
+        # Updating cached searches after a change to books discards results from previous days
+        check({1}, ('New',))
+        with days_later(10):
+            cache.set_field('title', {2: 'changed'})
+            self.assertEqual(set(), cache.search('date:today'))
+
+        # A search that finishes after midnight is not cached for the new day
+        search_api = cache._search_api
+        search_api.clear_caches()
+        date_search = search_api.date_search
+
+        def search_across_midnight(*args: object) -> object:
+            with days_later(1):
+                search_api.current_cache()
+            return date_search(*args)
+
+        with patch.object(search_api, 'date_search', search_across_midnight):
+            cache.search('date:today')
+        self.assertNotIn('date:today', search_api.cache.item_map)
+
+        # Fetching metadata the next day does not repeatedly discard the composite caches
+        cache.virtual_libraries_for_books((1,))
+        with days_later(1), patch.object(cache, 'clear_composite_caches') as clear:
+            for _ in range(3):
+                cache.get_metadata(1)
+            self.assertLessEqual(clear.call_count, 1)
+
+        # Cached vl: searches are not updated using other not yet updated searches
+        cache.set_field('timestamp', {1: old})
+        search_api.clear_caches()
+        with patch.object(search_api.cache, 'limit', 3):
+            # Evict date:today and search it again so that it is newer than vl:New
+            for query in ('date:today', 'vl:New', 'title:a', 'title:b', 'vl:New', 'date:today'):
+                cache.search(query)
+        self.assertEqual({'vl:New', 'date:today'} - set(search_api.cache.item_map), set())
+        cache.set_field('timestamp', {1: now})
+        self.assertEqual({1}, cache.search('vl:New'))
+
+        # Template searches can depend on the time of day, so are not cached
+        template = 'template:"{title}#@#:t:Title One"'
+        cache.saved_search_add('tmpl', template)
+        for query in (template, 'search:"=tmpl"'):
+            cache.search(query)
+            self.assertNotIn(query, cache._search_api.current_cache().item_map)
+
+        # Searches that use templates indirectly are cached until the day changes
+        cache.set_pref('virtual_libraries', {'T': template})
+        for query in ('vl:T', 'tmpl:"{title}#@#:t:Title One"'):
+            cache.search(query)
+            self.assertIn(query, cache._search_api.current_cache().item_map)
+            with days_later(1):
+                self.assertNotIn(query, cache._search_api.current_cache().item_map)
 
     # }}}
 

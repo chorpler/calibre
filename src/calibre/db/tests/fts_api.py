@@ -151,6 +151,29 @@ class FTSAPITest(BaseTest):
         for w in workers:
             self.assertFalse(w.is_alive())
 
+    def test_fts_indexing_starts_after_init(self) -> None:
+        from calibre.db.backend import DB
+        from calibre.db.cache import Cache
+
+        cache = self.new_library()
+        cache.add_format(1, 'TXT', BytesIO(b'left over text'))
+        cache.enable_fts(start_pool=False)
+        cache.close()
+        # Indexing the books left dirty by the previous session needs the
+        # fields, which are only loaded by init(). Earlier it was started by
+        # the constructor and dropped the first book it tried to index.
+        cache = Cache(DB(self.library_path))
+        self.libraries_to_close.append(cache)
+        # This is the actual regression check. Whether the first book gets dropped
+        # depends on thread timing, so the checks below can pass even if it breaks.
+        self.assertIsNone(cache.fts_queue_thread)
+        cache.init()
+        self.assertIsNotNone(cache.fts_queue_thread)
+        fts = cache.backend.fts
+        assert fts is not None
+        self.wait_for_fts_to_finish(fts)
+        self.ae([(r['book'], r['format'], r['searchable_text']) for r in self.text_records(fts)], [(1, 'TXT', 'left over text')])
+
     def test_fts_search(self) -> None:
         cache = self.new_library()
         fts = cache.enable_fts()
@@ -173,6 +196,26 @@ class FTSAPITest(BaseTest):
             {x['text'] for x in cache.fts_search('also', highlight_start='[', highlight_end=']', snippet_size=3)},
             {'…will [also] help…'},
         )
+        # More snippets are cut around the other matches, and the first is the one snippet() gives
+        self.ae(
+            [x['snippets'] for x in cache.fts_search('help', highlight_start='[', highlight_end=']', snippet_size=3, max_snippets=3) if x['id'] == 1],
+            [['…to [help] with…']],
+        )
+        self.ae(
+            [x['snippets'] for x in cache.fts_search('text OR search', highlight_start='[', highlight_end=']', snippet_size=3, max_snippets=3) if x['id'] == 2],
+            [['…long [text] that…', '…testing of [search]']],
+        )
+        # Markers can be empty, which once caused an infinite loop, or occur in the text of the book
+        for marker in ('', 'e'):
+            self.ae(
+                [
+                    x['snippets']
+                    for x in cache.fts_search('text OR search', highlight_start=marker, highlight_end=marker, snippet_size=3, max_snippets=3)
+                    if x['id'] == 2
+                ],
+                [[f'…long {marker}text{marker} that…', f'…testing of {marker}search{marker}']],
+            )
+        self.assertNotIn('snippets', cache.fts_search('help', highlight_start='[', highlight_end=']', snippet_size=3)[0])
         self.ae({x['text'] for x in cache.fts_search('also', return_text=False)}, {''})
         fts = cache.reindex_fts()
         self.assertTrue(fts.pool.initialized)

@@ -7,6 +7,7 @@ import re
 import sys
 from itertools import chain
 from typing import IO, TYPE_CHECKING, cast
+from xml.sax.saxutils import escape
 
 from calibre import setup_cli_handlers
 from calibre.ebooks.lrf.meta import LRFMetaFile
@@ -16,9 +17,15 @@ from calibre.utils.filenames import ascii_filename
 from calibre.utils.localization import _
 
 if TYPE_CHECKING:
+    import unittest
     from collections.abc import Iterator
 
     from calibre.ebooks.lrf.objects import ImageStream, LRFObject
+
+
+def xml(value: object) -> str:
+    # For use in both element content and double quoted attributes
+    return escape(str(value), {'"': '&quot;'})
 
 
 class LRFDocument(LRFMetaFile):
@@ -117,25 +124,25 @@ class LRFDocument(LRFMetaFile):
 
     def to_xml(self, write_files: bool = True) -> str:
         bookinfo = '<BookInformation>\n<Info version="1.1">\n<BookInfo>\n'
-        bookinfo += f'<Title reading="{self.metadata.title_reading}">{self.metadata.title}</Title>\n'
-        bookinfo += f'<Author reading="{self.metadata.author_reading}">{self.metadata.author}</Author>\n'
-        bookinfo += f'<BookID>{self.metadata.book_id}</BookID>\n'
-        bookinfo += f'<Publisher reading="">{self.metadata.publisher}</Publisher>\n'
-        bookinfo += f'<Label reading="">{self.metadata.label}</Label>\n'
-        bookinfo += f'<Category reading="">{self.metadata.category}</Category>\n'
-        bookinfo += f'<Classification reading="">{self.metadata.classification}</Classification>\n'
-        bookinfo += f'<FreeText reading="">{self.metadata.free_text}</FreeText>\n</BookInfo>\n<DocInfo>\n'
+        bookinfo += f'<Title reading="{xml(self.metadata.title_reading)}">{xml(self.metadata.title)}</Title>\n'
+        bookinfo += f'<Author reading="{xml(self.metadata.author_reading)}">{xml(self.metadata.author)}</Author>\n'
+        bookinfo += f'<BookID>{xml(self.metadata.book_id)}</BookID>\n'
+        bookinfo += f'<Publisher reading="">{xml(self.metadata.publisher)}</Publisher>\n'
+        bookinfo += f'<Label reading="">{xml(self.metadata.label)}</Label>\n'
+        bookinfo += f'<Category reading="">{xml(self.metadata.category)}</Category>\n'
+        bookinfo += f'<Classification reading="">{xml(self.metadata.classification)}</Classification>\n'
+        bookinfo += f'<FreeText reading="">{xml(self.metadata.free_text)}</FreeText>\n</BookInfo>\n<DocInfo>\n'
         th = self.doc_info.thumbnail
         if th:
             prefix = ascii_filename(self.metadata.title)
-            bookinfo += '<CThumbnail file="{}" />\n'.format(prefix + '_thumbnail.' + self.doc_info.thumbnail_extension)
+            bookinfo += '<CThumbnail file="{}" />\n'.format(xml(prefix + '_thumbnail.' + self.doc_info.thumbnail_extension))
             if write_files:
                 with open(prefix + '_thumbnail.' + self.doc_info.thumbnail_extension, 'wb') as f:
                     f.write(th)
-        bookinfo += f'<Language reading="">{self.doc_info.language}</Language>\n'
-        bookinfo += f'<Creator reading="">{self.doc_info.creator}</Creator>\n'
-        bookinfo += f'<Producer reading="">{self.doc_info.producer}</Producer>\n'
-        bookinfo += f'<SumPage>{self.doc_info.page}</SumPage>\n</DocInfo>\n</Info>\n{self.toc}</BookInformation>\n'
+        bookinfo += f'<Language reading="">{xml(self.doc_info.language)}</Language>\n'
+        bookinfo += f'<Creator reading="">{xml(self.doc_info.creator)}</Creator>\n'
+        bookinfo += f'<Producer reading="">{xml(self.doc_info.producer)}</Producer>\n'
+        bookinfo += f'<SumPage>{xml(self.doc_info.page)}</SumPage>\n</DocInfo>\n</Info>\n{self.toc}</BookInformation>\n'
         pages = ''
         done_main = False
         pt_id = -1
@@ -170,6 +177,146 @@ class LRFDocument(LRFMetaFile):
         if write_files:
             self.write_files()
         return '<BBeBXylog version="1.0">\n' + bookinfo + pages + styles + objects + '</BBeBXylog>'
+
+
+def find_tests() -> unittest.TestSuite:
+    import unittest
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from calibre.customize.conversion import OptionRecommendation
+    from calibre.ebooks.conversion.plumber import Plumber
+    from calibre.utils.logging import DevNull
+
+    class LRFTest(unittest.TestCase):
+        def test_lrf_literal_entity_text(self) -> None:
+            with TemporaryDirectory() as tdir:
+                src, lrf, txt = (Path(tdir) / name for name in ('input.html', 'book.lrf', 'output.txt'))
+                src.write_text(
+                    '<html><head><title>T &amp;amp; &amp;copy;</title></head><body><h2>H &amp; &lt;h&gt;</h2>'
+                    '<p>&amp;lt;b&amp;gt; &amp;#60; a &amp; b &lt;i&gt;</p></body></html>',
+                    encoding='utf-8',
+                )
+                plumber = Plumber(str(src), str(lrf), DevNull())
+                plumber.merge_ui_recommendations([('level1_toc', '//h:h2', 3)])
+                plumber.run()
+                plumber = Plumber(str(lrf), str(txt), DevNull())
+                plumber.run()
+                text = txt.read_text(encoding='utf-8')
+            for expected in ('H & <h>', '&lt;b&gt; &#60; a & b <i>'):
+                self.assertIn(expected, text)
+            self.assertEqual(plumber.oeb.metadata.title[0].value, 'T &amp; &copy;')
+            self.assertIn('H & <h>', [item.title for item in plumber.oeb.toc])
+
+        def test_lrf_output_tags(self) -> None:
+            from calibre.ebooks.lrf.meta import get_metadata
+
+            with TemporaryDirectory() as tdir:
+                src, lrf = (Path(tdir) / name for name in ('input.html', 'book.lrf'))
+                src.write_text('<html><head><title>T</title></head><body><p>Text</p></body></html>', encoding='utf-8')
+                plumber = Plumber(str(src), str(lrf), DevNull())
+                plumber.merge_ui_recommendations([('tags', 'tag one,ü tag', OptionRecommendation.HIGH)])
+                plumber.run()
+                with lrf.open('rb') as f:
+                    self.assertEqual(get_metadata(f).tags, ['tag one', 'ü tag'])
+
+        def test_lrf_set_metadata_tags(self) -> None:
+            from calibre.ebooks.lrf.meta import LRFMetaFile, get_metadata, set_metadata
+            from calibre.ebooks.metadata.book.base import Metadata
+
+            with TemporaryDirectory() as tdir:
+                src, lrf = (Path(tdir) / name for name in ('input.html', 'book.lrf'))
+                src.write_text('<html><head><title>T</title></head><body><p>Text</p></body></html>', encoding='utf-8')
+                Plumber(str(src), str(lrf), DevNull()).run()
+                tags = ['tag one', 'ü tag', 'Ключ']
+                with lrf.open('r+b') as f:
+                    mi = Metadata('T', ['A'])
+                    mi.tags = tags
+                    set_metadata(f, mi)
+                with lrf.open('rb') as f:
+                    self.assertEqual(get_metadata(f).tags, tags)
+                # The classification is read as a tag, it must not be duplicated or kept when the tag is removed
+                with lrf.open('r+b') as f:
+                    LRFMetaFile(f).classification = 'Zed'
+                for tags in (['tag one', 'Zed'], ['tag one']):
+                    with lrf.open('r+b') as f:
+                        mi.tags = tags
+                        set_metadata(f, mi)
+                    with lrf.open('rb') as f:
+                        self.assertEqual(get_metadata(f).tags, tags)
+                # Changing the tags of metadata that was read from the file
+                with lrf.open('r+b') as f:
+                    mi = get_metadata(f)
+                    mi.tags = ['changed']
+                    set_metadata(f, mi)
+                with lrf.open('rb') as f:
+                    self.assertEqual(get_metadata(f).tags, ['changed'])
+                # A category that is set explicitly, as by ebook-meta --category, is still written
+                with lrf.open('r+b') as f:
+                    mi.category = 'History'
+                    set_metadata(f, mi)
+                with lrf.open('rb') as f:
+                    self.assertEqual(get_metadata(f).tags, ['History'])
+                # Empty tags are only removed from the file when asked for
+                mi = Metadata('T', ['A'])
+                for null_fields, expected in (((), ['History']), (('tags',), [])):
+                    with lrf.open('r+b') as f:
+                        set_metadata(f, mi, null_fields=null_fields)
+                    with lrf.open('rb') as f:
+                        self.assertEqual(get_metadata(f).tags, expected)
+
+        def test_lrf_set_metadata_clear_fields(self) -> None:
+            from calibre.ebooks.lrf.meta import get_metadata, set_metadata
+            from calibre.ebooks.metadata.book.base import Metadata
+
+            with TemporaryDirectory() as tdir:
+                src, lrf = (Path(tdir) / name for name in ('input.html', 'book.lrf'))
+                src.write_text('<html><head><title>T</title></head><body><p>Text</p></body></html>', encoding='utf-8')
+                Plumber(str(src), str(lrf), DevNull()).run()
+                mi = Metadata('T', ['A'])
+                mi.comments, mi.publisher = 'Comments', 'Pub'
+                with lrf.open('r+b') as f:
+                    set_metadata(f, mi)
+                # Empty fields are only removed from the file when asked for
+                for null_fields, expected in (((), ('Comments', 'Pub')), (('comments', 'publisher'), ('', None))):
+                    with lrf.open('r+b') as f:
+                        set_metadata(f, Metadata('T', ['A']), null_fields=null_fields)
+                    with lrf.open('rb') as f:
+                        o = get_metadata(f)
+                        self.assertEqual((o.comments, o.publisher), expected)
+
+        def test_lrf_set_metadata_authors(self) -> None:
+            from calibre.ebooks.lrf.meta import get_metadata, set_metadata
+            from calibre.ebooks.metadata.book.base import Metadata
+
+            with TemporaryDirectory() as tdir:
+                src, lrf = (Path(tdir) / name for name in ('input.html', 'book.lrf'))
+                src.write_text('<html><head><title>T</title></head><body><p>Text</p></body></html>', encoding='utf-8')
+                Plumber(str(src), str(lrf), DevNull()).run()
+                authors = ['John Smith', 'Jane Doe', 'A & B']
+                with lrf.open('r+b') as f:
+                    set_metadata(f, Metadata('T', authors))
+                with lrf.open('rb') as f:
+                    self.assertEqual(get_metadata(f).authors, authors)
+
+        def test_lrf_output_authors(self) -> None:
+            from calibre.ebooks.lrf.meta import get_metadata
+            from calibre.ebooks.metadata import authors_to_string
+
+            authors = ['John Smith', 'AT&T']
+            with TemporaryDirectory() as tdir:
+                src, lrf = (Path(tdir) / name for name in ('input.html', 'book.lrf'))
+                src.write_text('<html><head><title>T</title></head><body><p>Text</p></body></html>', encoding='utf-8')
+                plumber = Plumber(str(src), str(lrf), DevNull())
+                plumber.merge_ui_recommendations([('authors', authors_to_string(authors), 3), ('header', True, 3)])
+                plumber.run()
+                with lrf.open('rb') as f:
+                    self.assertEqual(get_metadata(f).authors, authors)
+                    xml = LRFDocument(f)
+                    xml.parse()
+                    self.assertIn('T by John Smith &amp; AT&amp;T', xml.to_xml(write_files=False))
+
+    return unittest.defaultTestLoader.loadTestsFromTestCase(LRFTest)
 
 
 def option_parser() -> OptionParser:

@@ -14,12 +14,13 @@ from lxml import etree
 from calibre import prints
 from calibre.ebooks.metadata import authors_to_string, check_isbn, fmt_sidx, null_remover, string_to_authors
 from calibre.ebooks.metadata.book.base import Metadata
-from calibre.ebooks.metadata.book.json_codec import decode_is_multiple, encode_is_multiple, object_to_unicode
+from calibre.ebooks.metadata.book.json_codec import decode_is_multiple, disable_composite_evaluation, encode_is_multiple, object_to_unicode
 from calibre.ebooks.metadata.utils import create_manifest_item, ensure_unique, normalize_languages, parse_opf, pretty_print_opf
 from calibre.ebooks.oeb.base import DC, OPF, OPF2_NSMAP
 from calibre.utils.config import from_json, to_json
 from calibre.utils.date import fix_only_date, is_date_undefined, isoformat, utcnow, w3cdtf
 from calibre.utils.date import parse_date as parse_date_
+from calibre.utils.icu import lower as icu_lower
 from calibre.utils.iso8601 import parse_iso8601
 from calibre.utils.localization import _, canonicalize_lang
 
@@ -84,13 +85,28 @@ def remove_element(e: _Element, refines: Refines) -> None:
     e.getparent().remove(e)  # ty: ignore[missing-union-attribute] callers only pass elements that are in the OPF tree
 
 
+def metadata_text(elem: _Element) -> str:
+    # XML comments and processing instructions can split a value across text nodes.
+    return (''.join(elem.itertext()) if len(elem) else elem.text or '').strip()
+
+
+def set_metadata_text(elem: _Element, val: str | None) -> None:
+    # Replace the entire old value, keeping attributes, comments and processing instructions
+    for child in elem:
+        if isinstance(child.tag, str):
+            elem.remove(child)
+        else:
+            child.tail = None
+    elem.text = val
+
+
 def properties_for_id(item_id: str | None, refines: Refines) -> dict[str, str]:
     ans: dict[str, str] = {}
     if item_id:
         for elem in refines[item_id]:
             key = elem.get('property')
             if key:
-                val = (elem.text or '').strip()
+                val = metadata_text(elem)
                 if val:
                     ans[key] = val
     return ans
@@ -102,7 +118,7 @@ def properties_for_id_with_scheme(item_id: str | None, prefixes: Prefixes, refin
         for elem in refines[item_id]:
             key = elem.get('property')
             if key:
-                val = (elem.text or '').strip()
+                val = metadata_text(elem)
                 if val:
                     scheme = elem.get('scheme') or None
                     scheme_ns = None
@@ -295,7 +311,7 @@ def parse_identifier(ident: _Element, val: str, refines: Refines) -> tuple[str, 
 def read_identifiers(root: _Element, prefixes: Prefixes, refines: Refines) -> defaultdict[str, list[str]]:
     ans: defaultdict[str, list[str]] = defaultdict(list)
     for ident in XPath('./opf:metadata/dc:identifier')(root):
-        val = (ident.text or '').strip()
+        val = metadata_text(ident)
         if val:
             scheme, val = parse_identifier(ident, val, refines)
             if scheme and val:
@@ -310,7 +326,7 @@ def set_identifiers(root: _Element, prefixes: Prefixes, refines: Refines, new_id
         if uid is not None and uid == ident.get('id'):
             package_identifier = ident
             continue
-        val = (ident.text or '').strip()
+        val = metadata_text(ident)
         if not val:
             ident.getparent().remove(ident)
             continue
@@ -338,12 +354,12 @@ def identifier_writer(name: str) -> Callable[[_Element, Prefixes, Refines, int |
             is_package_id = uid is not None and uid == ident.get('id')
             if is_package_id:
                 package_identifier = ident
-            val = (ident.text or '').strip()
+            val = metadata_text(ident)
             if (val.startswith(name + ':') or ident.get(OPF('scheme')) == name) and not is_package_id:
                 remove_element(ident, refines)
         metadata = XPath('./opf:metadata')(root)[0]
         if ival and package_identifier is not None:
-            pval = (package_identifier.text or '').strip()
+            pval = metadata_text(package_identifier)
             if pval and parse_identifier(package_identifier, pval, refines) == (name, str(ival)):
                 # The package identifier already has this value, no need to duplicate it
                 return
@@ -389,7 +405,7 @@ def find_main_title(root: _Element, refines: Refines, remove_blanks: bool = Fals
     fallback: _Element | None = None
     fallback_rank = 0
     for title in XPath('./opf:metadata/dc:title')(root):
-        if not title.text or not title.text.strip():
+        if not metadata_text(title):
             if remove_blanks:
                 remove_element(title, refines)
             continue
@@ -404,11 +420,7 @@ def find_main_title(root: _Element, refines: Refines, remove_blanks: bool = Fals
 def find_subtitles(root: _Element, refines: Refines, main_title: _Element | None) -> list[_Element]:
     # The main title is never a subtitle, even when it is the fallback for a
     # book whose titles are all marked as subtitles
-    return [
-        title
-        for title in XPath('./opf:metadata/dc:title')(root)
-        if title is not main_title and title.text and title.text.strip() and is_subtitle(title, refines)
-    ]
+    return [title for title in XPath('./opf:metadata/dc:title')(root) if title is not main_title and metadata_text(title) and is_subtitle(title, refines)]
 
 
 @simple_text
@@ -416,12 +428,10 @@ def read_title(root: _Element, prefixes: Prefixes, refines: Refines) -> str | No
     main_title = find_main_title(root, refines)
     if main_title is None:
         return None
-    assert main_title.text is not None  # find_main_title() only returns titles with non-blank text
-    ans = main_title.text.strip()
+    ans = metadata_text(main_title)
     subtitles = find_subtitles(root, refines, main_title)
     if subtitles:
-        assert subtitles[0].text is not None  # find_subtitles() only returns titles with non-blank text
-        ans += ': ' + subtitles[0].text.strip()
+        ans += ': ' + metadata_text(subtitles[0])
     return ans
 
 
@@ -449,7 +459,7 @@ def set_title(root: _Element, prefixes: Prefixes, refines: Refines, title: str |
         m = XPath('./opf:metadata')(root)[0]
         main_title = m.makeelement(DC('title'))
         m.insert(0, main_title)
-    main_title.text = title or None
+    set_metadata_text(main_title, title or None)
     ts = [refdef('file-as', title_sort)] if title_sort else ()
     set_refines(main_title, refines, refdef('title-type', 'main'), *ts)
     for m in XPath('./opf:metadata/opf:meta[@name="calibre:title_sort"]')(root):
@@ -464,7 +474,7 @@ def set_title(root: _Element, prefixes: Prefixes, refines: Refines, title: str |
 def read_languages(root: _Element, prefixes: Prefixes, refines: Refines) -> list[str]:
     ans: list[str] = []
     for lang in XPath('./opf:metadata/dc:language')(root):
-        val = canonicalize_lang((lang.text or '').strip())
+        val = canonicalize_lang(metadata_text(lang))
         if val and val not in ans and val != 'und':
             ans.append(val)
     return uniq(ans)
@@ -474,7 +484,7 @@ def set_languages(root: _Element, prefixes: Prefixes, refines: Refines, language
     opf_languages: list[str] = []
     for lang in XPath('./opf:metadata/dc:language')(root):
         remove_element(lang, refines)
-        val = (lang.text or '').strip()
+        val = metadata_text(lang)
         if val:
             opf_languages.append(val)
     languages = list(filter(lambda x: x and x != 'und', normalize_languages(opf_languages, languages)))
@@ -529,7 +539,7 @@ def read_authors(root: _Element, prefixes: Prefixes, refines: Refines) -> list[A
         return Author(normalize_whitespace(val), normalize_whitespace(aus), seq)
 
     for item in XPath('./opf:metadata/dc:creator')(root):
-        val = (item.text or '').strip()
+        val = metadata_text(item)
         if val:
             props = properties_for_id_with_scheme(item.get('id'), prefixes, refines)
             role = props.get('role')
@@ -588,7 +598,7 @@ def set_authors(root: _Element, prefixes: Prefixes, refines: Refines, authors: I
 def read_book_producers(root: _Element, prefixes: Prefixes, refines: Refines) -> list[str]:
     ans: list[str] = []
     for item in XPath('./opf:metadata/dc:contributor')(root):
-        val = (item.text or '').strip()
+        val = metadata_text(item)
         if val:
             props = properties_for_id_with_scheme(item.get('id'), prefixes, refines)
             role = props.get('role')
@@ -640,7 +650,7 @@ def parse_date(raw: str, is_w3cdtf: bool = False) -> datetime:
 
 def read_pubdate(root: _Element, prefixes: Prefixes, refines: Refines) -> datetime | None:
     for date in XPath('./opf:metadata/dc:date')(root):
-        val = (date.text or '').strip()
+        val = metadata_text(date)
         if val:
             try:
                 return parse_date(val)
@@ -664,7 +674,7 @@ def read_timestamp(root: _Element, prefixes: Prefixes, refines: Refines) -> date
     pq = f'{CALIBRE_PREFIX}:timestamp'
     sq = '{}:w3cdtf'.format(reserved_prefixes['dcterms'])
     for meta in XPath('./opf:metadata/opf:meta[@property]')(root):
-        val = (meta.text or '').strip()
+        val = metadata_text(meta)
         if val:
             prop = expand_prefix(meta.get('property'), prefixes)
             if prop.lower() == pq:
@@ -706,7 +716,7 @@ def read_last_modified(root: _Element, prefixes: Prefixes, refines: Refines) -> 
     pq = '{}:modified'.format(reserved_prefixes['dcterms'])
     sq = '{}:w3cdtf'.format(reserved_prefixes['dcterms'])
     for meta in XPath('./opf:metadata/opf:meta[@property]')(root):
-        val = (meta.text or '').strip()
+        val = metadata_text(meta)
         if val:
             prop = expand_prefix(meta.get('property'), prefixes)
             if prop.lower() == pq:
@@ -731,7 +741,7 @@ def set_last_modified(root: _Element, prefixes: Prefixes, refines: Refines, val:
         m = XPath('./opf:metadata')(root)[0]
         meta = m.makeelement(OPF('meta'), attrib={'property': 'dcterms:modified', 'scheme': 'dcterms:W3CDTF'})
         m.append(meta)
-    meta.text = sval
+    set_metadata_text(meta, sval)
 
 
 # }}}
@@ -742,8 +752,9 @@ def set_last_modified(root: _Element, prefixes: Prefixes, refines: Refines, val:
 def read_comments(root: _Element, prefixes: Prefixes, refines: Refines) -> str:
     ans = ''
     for dc in XPath('./opf:metadata/dc:description')(root):
-        if dc.text:
-            ans += '\n' + dc.text.strip()
+        val = metadata_text(dc)
+        if val:
+            ans += '\n' + val
     return ans.strip()
 
 
@@ -767,8 +778,9 @@ def set_comments(root: _Element, prefixes: Prefixes, refines: Refines, val: str 
 @simple_text
 def read_publisher(root: _Element, prefixes: Prefixes, refines: Refines) -> str | None:
     for dc in XPath('./opf:metadata/dc:publisher')(root):
-        if dc.text:
-            return dc.text
+        val = metadata_text(dc)
+        if val:
+            return val
 
 
 def set_publisher(root: _Element, prefixes: Prefixes, refines: Refines, val: str | None) -> None:
@@ -791,8 +803,7 @@ def set_publisher(root: _Element, prefixes: Prefixes, refines: Refines, val: str
 def read_tags(root: _Element, prefixes: Prefixes, refines: Refines) -> list[str]:
     ans: list[str | None] = []
     for dc in XPath('./opf:metadata/dc:subject')(root):
-        if dc.text:
-            ans.extend(map(normalize_whitespace, dc.text.split(',')))
+        ans.extend(map(normalize_whitespace, metadata_text(dc).split(',')))
     return uniq(list(filter(None, ans)))
 
 
@@ -817,7 +828,7 @@ def set_tags(root: _Element, prefixes: Prefixes, refines: Refines, val: Iterable
 def read_rating(root: _Element, prefixes: Prefixes, refines: Refines) -> float | None:
     pq = f'{CALIBRE_PREFIX}:rating'
     for meta in XPath('./opf:metadata/opf:meta[@property]')(root):
-        val = (meta.text or '').strip()
+        val = metadata_text(meta)
         if val:
             prop = expand_prefix(meta.get('property'), prefixes)
             if prop.lower() == pq:
@@ -859,18 +870,29 @@ def set_rating(root: _Element, prefixes: Prefixes, refines: Refines, val: float 
 # Series {{{
 
 
+def series_collections(root: _Element, refines: Refines) -> Iterator[tuple[_Element, str, float]]:
+    # A collection can itself belong to a series, which says nothing about the
+    # book's position in a series. All other memberships are treated as the
+    # book's, as some files have them refine, for example, the title.
+    collections = XPath('./opf:metadata/opf:meta[@property="belongs-to-collection"]')(root)
+    nested = {'#' + meta.get('id', '') for meta in collections if meta.get('id')}
+    for meta in collections:
+        if not meta.get('id') or meta.get('refines') in nested:
+            continue
+        props = properties_for_id(meta.get('id'), refines)
+        if props.get('collection-type') == 'series':
+            try:
+                index = float(props.get('group-position', '1'))
+            except ValueError:
+                index = 1.0
+            yield meta, normalize_whitespace(metadata_text(meta)), index
+
+
 def read_series(root: _Element, prefixes: Prefixes, refines: Refines) -> tuple[str | None, float]:
+    for _meta, name, index in series_collections(root, refines):
+        if name:
+            return name, index
     series_index = 1.0
-    for meta in XPath('./opf:metadata/opf:meta[@property="belongs-to-collection" and @id]')(root):
-        val = (meta.text or '').strip()
-        if val:
-            props = properties_for_id(meta.get('id'), refines)
-            if props.get('collection-type') == 'series':
-                try:
-                    series_index = float(props.get('group-position').strip())  # ty: ignore[missing-union-attribute] the AttributeError when missing is suppressed
-                except Exception:
-                    pass
-                return normalize_whitespace(val), series_index
     for si in XPath('./opf:metadata/opf:meta[@name="calibre:series_index"]/@content')(root):
         try:
             series_index = float(si)
@@ -884,21 +906,80 @@ def read_series(root: _Element, prefixes: Prefixes, refines: Refines) -> tuple[s
     return None, series_index
 
 
-def create_series(root: _Element, refines: Refines, series: str, series_index: str) -> None:
+def create_series(root: _Element, refines: Refines, series: str, series_index: str, before: _Element | None = None) -> None:
     m = XPath('./opf:metadata')(root)[0]
     d = m.makeelement(OPF('meta'), attrib={'property': 'belongs-to-collection'})
     d.text = series
-    m.append(d)
+    if before is None:
+        m.append(d)
+    else:
+        before.addprevious(d)
     set_refines(d, refines, refdef('collection-type', 'series'), refdef('group-position', series_index))
+
+
+def set_series_position(meta: _Element, refines: Refines, index: float) -> None:
+    eid = ensure_id(meta)
+    for pos in reversed(refines[eid]):
+        if pos.get('property') == 'group-position':
+            set_metadata_text(pos, fmt_sidx(index))
+            return
+    pos = meta.makeelement(OPF('meta'), attrib={'property': 'group-position', 'refines': '#' + eid})
+    pos.text = fmt_sidx(index)
+    meta.addnext(pos)
+    refines[eid].append(pos)
+
+
+def remove_collections(root: _Element, refines: Refines, pending: list[_Element]) -> None:
+    # A collection may be refined by both meta and link elements, which in
+    # turn can have refinements of their own. Only meta is indexed in refines.
+    links: defaultdict[str, list[_Element]] = defaultdict(list)
+    for link in XPath('./opf:metadata/opf:link[starts-with(@refines, "#")]')(root):
+        links[link.attrib['refines'][1:]].append(link)
+    while pending:
+        elem = pending.pop()
+        if eid := elem.get('id'):
+            pending.extend(refines.pop(eid, ()))
+            pending.extend(links.pop(eid, ()))
+        parent = elem.getparent()
+        if parent is not None:
+            parent.remove(elem)
+        # Keep the index valid for the other writers that share it
+        target = elem.get('refines') or ''
+        if target.startswith('#') and elem in (siblings := refines.get(target[1:], [])):
+            siblings.remove(elem)
 
 
 def set_series(root: _Element, prefixes: Prefixes, refines: Refines, series: str | None, series_index: float) -> None:
     for meta in XPath('./opf:metadata/opf:meta[@name="calibre:series" or @name="calibre:series_index"]')(root):
         remove_element(meta, refines)
-    for meta in XPath('./opf:metadata/opf:meta[@property="belongs-to-collection"]')(root):
-        remove_element(meta, refines)
-    if series:
-        create_series(root, refines, series, fmt_sidx(series_index))
+    collections = list(series_collections(root, refines))
+    series = normalize_whitespace(series)
+    if not series:
+        remove_collections(root, refines, [meta for meta, _name, _index in collections])
+        return
+
+    # calibre displays the first series. Leave independent collections alone
+    # and retain the identifier and alternate names of an existing series.
+    primary = next((meta for meta, name, _index in collections if name), None)
+    # A change of case only is still the same series, but prefer an exact match
+    match = next((c for c in collections if c[1] == series), None)
+    if match is None:
+        lname = icu_lower(series)
+        match = next((c for c in collections if icu_lower(c[1]) == lname), None)
+    if match is None:
+        create_series(root, refines, series, fmt_sidx(series_index), before=primary)
+    else:
+        meta, name, index = match
+        if name != series:
+            set_metadata_text(meta, series)
+        if index != series_index:
+            set_series_position(meta, refines, series_index)
+        if meta is primary:
+            return
+        assert primary is not None
+        primary.addprevious(meta)
+    if primary is not None:
+        remove_collections(root, refines, [primary])
 
 
 # }}}
@@ -911,7 +992,7 @@ def dict_reader(name: str, load: Callable[[str], object] = json.loads, try2: boo
 
     def reader(root: _Element, prefixes: Prefixes, refines: Refines) -> MetadataDict | None:
         for meta in XPath('./opf:metadata/opf:meta[@property]')(root):
-            val = (meta.text or '').strip()
+            val = metadata_text(meta)
             if val:
                 prop = expand_prefix(meta.get('property'), prefixes)
                 if prop.lower() == pq:
@@ -984,6 +1065,7 @@ def deserialize_user_metadata(val: str) -> dict[str, MetadataDict]:
     ans: dict[str, MetadataDict] = {}
     for name, fm in val.items():
         decode_is_multiple(fm)
+        disable_composite_evaluation(fm)
         ans[name] = fm
     return ans
 
@@ -1004,6 +1086,7 @@ def read_user_metadata2(root: _Element, remove_tags: bool = False) -> dict[str, 
         try:
             fm = json.loads(fm, object_hook=from_json)
             decode_is_multiple(fm)
+            disable_composite_evaluation(fm)
             ans[name] = fm
         except Exception:
             prints('Failed to read user metadata:', name)
@@ -1228,7 +1311,7 @@ def apply_metadata(
         set_publisher(root, prefixes, refines, mi.publisher)
     if ok('tags'):
         set_tags(root, prefixes, refines, mi.tags)
-    if ok('rating') and mi.rating is not None and float(mi.rating) > 0.1:
+    if ok('rating') and (not mi.rating or float(mi.rating) > 0.1):
         set_rating(root, prefixes, refines, mi.rating)
     if ok('series'):
         sidx = mi.series_index if isinstance(mi.series_index, (int, float)) else 1.0

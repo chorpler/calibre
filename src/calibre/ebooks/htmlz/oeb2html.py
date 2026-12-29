@@ -9,12 +9,12 @@ import re
 from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urldefrag
+from xml.sax.saxutils import escape
 
 from kgcss import Stylesheet, parse_style, replace_urls
 from lxml import etree, html
 
-from calibre import prepare_string_for_xml
-from calibre.ebooks.oeb.base import OEB_IMAGES, SVG_NS, XHTML, XHTML_NS, XLINK, barename, namespace, rewrite_idrefs, rewrite_links, urlnormalize
+from calibre.ebooks.oeb.base import OEB_IMAGES, SVG_NS, XHTML, XHTML_NS, XLINK, barename, iter_srcset, namespace, rewrite_idrefs, rewrite_links, urlnormalize
 from calibre.ebooks.oeb.stylizer import Stylizer
 from calibre.utils.localization import _
 from calibre.utils.logging import default_log
@@ -28,7 +28,14 @@ if TYPE_CHECKING:
     from calibre.ebooks.oeb.base import Manifest, OEBBook
     from calibre.utils.logging import Log
 
+ATTRIBUTE_ENTITIES = {'"': '&quot;', "'": '&apos;'}
 SELF_CLOSING_TAGS = {'area', 'base', 'basefont', 'br', 'hr', 'input', 'img', 'link', 'meta'}
+
+
+def srcset_candidate_size(descriptors: str) -> float:
+    # The width or pixel density of a candidate, which is 1x when unspecified
+    m = re.match(r'(\d*\.?\d+)[wx](?:\s|$)', descriptors)
+    return 1.0 if m is None else float(m.group(1))
 
 
 class OEB2HTML:
@@ -64,12 +71,7 @@ class OEB2HTML:
         return self.mlize_spine(oeb_book)
 
     def mlize_spine(self, oeb_book: OEBBook) -> str:
-        output = [
-            (
-                '<html><head><meta http-equiv="Content-Type" content="text/html;charset=utf-8" /><title>'
-                f'{prepare_string_for_xml(self.book_title)}</title></head><body>'
-            )
-        ]
+        output = [(f'<html><head><meta http-equiv="Content-Type" content="text/html;charset=utf-8" /><title>{escape(self.book_title)}</title></head><body>')]
         for item in oeb_book.spine:
             self.log.debug(f'Converting {item.href} to HTML...')
             root = item.data
@@ -139,6 +141,19 @@ class OEB2HTML:
             return url
         return self.map_absolute_link(page.abshref(urlnormalize(url))) or url
 
+    def set_missing_image_sources(self, root: _Element, page: Manifest.Item) -> None:
+        # Text output can use one image per tag. Pick the largest packaged candidate before
+        # rewriting links, when a missing URL cannot be mistaken for a generated name.
+        for img in root.iter(XHTML('img')):
+            if img.get('src', '').strip():
+                continue
+            img.attrib.pop('src', None)  # An empty src would become a link to the page.
+            candidates = [
+                (url, descriptors) for url, _offset, descriptors in iter_srcset(img.get('srcset', '')) if page.abshref(urlnormalize(url)) in self.images
+            ]
+            if candidates:
+                img.set('src', max(candidates, key=lambda c: srcset_candidate_size(c[1]))[0])
+
     def map_absolute_link(self, abs_url: str) -> str:
         """Map a URL relative to the root of the book to its location in the output, returning an empty string if it is not a known resource"""
         if abs_url in self.images:
@@ -181,7 +196,7 @@ class OEB2HTML:
         return '; '.join(prop.css_text.rstrip(';') for prop in decl)
 
     def prepare_string_for_html(self, raw: str) -> str:
-        raw = prepare_string_for_xml(raw)
+        raw = escape(raw)
         raw = raw.replace('\u00ad', '&shy;')
         raw = raw.replace('\u2014', '&mdash;')
         raw = raw.replace('\u2013', '&ndash;')
@@ -204,7 +219,7 @@ class OEB2HTMLNoCSSizer(OEB2HTML):
         if not isinstance(elem.tag, str) or namespace(elem.tag) not in (XHTML_NS, SVG_NS):
             p = elem.getparent()
             if p is not None and isinstance(p.tag, str) and namespace(p.tag) in (XHTML_NS, SVG_NS) and elem.tail:
-                return [elem.tail]
+                return [self.prepare_string_for_html(elem.tail)]
             return ['']
 
         # Setup our variables.
@@ -232,7 +247,7 @@ class OEB2HTMLNoCSSizer(OEB2HTML):
         at = ''
         for k, v in attribs.items():
             k = k.split('}')[-1]
-            at += f' {k}="{prepare_string_for_xml(v, attribute=True)}"'
+            at += f' {k}="{escape(v, ATTRIBUTE_ENTITIES)}"'
 
         # Write the tag.
         text.append(f'<{tag}{at}')
@@ -291,7 +306,7 @@ class OEB2HTMLInlineCSSizer(OEB2HTML):
         if not isinstance(elem.tag, str) or namespace(elem.tag) not in (XHTML_NS, SVG_NS):
             p = elem.getparent()
             if p is not None and isinstance(p.tag, str) and namespace(p.tag) in (XHTML_NS, SVG_NS) and elem.tail:
-                return [elem.tail]
+                return [self.prepare_string_for_html(elem.tail)]
             return ['']
 
         # Setup our variables.
@@ -322,12 +337,12 @@ class OEB2HTMLInlineCSSizer(OEB2HTML):
         at = ''
         for k, v in attribs.items():
             k = k.split('}')[-1]
-            at += f' {k}="{prepare_string_for_xml(v, attribute=True)}"'
+            at += f' {k}="{escape(v, ATTRIBUTE_ENTITIES)}"'
 
         # Turn style into strings for putting in the tag.
         style_t = ''
         if style_a:
-            style_t = ' style="{}"'.format(style_a.replace('"', "'"))
+            style_t = ' style="{}"'.format(escape(style_a.replace('"', "'")))
 
         # Write the tag.
         text.append(f'<{tag}{at}{style_t}')
@@ -381,7 +396,7 @@ class OEB2HTMLClassCSSizer(OEB2HTML):
             css = '<link href="style.css" rel="stylesheet" type="text/css" />'
         else:
             css = '<style type="text/css">' + self.get_css(oeb_book) + '</style>'
-        title = f'<title>{prepare_string_for_xml(self.book_title)}</title>'
+        title = f'<title>{escape(self.book_title)}</title>'
         output = (
             ['<html><head><meta http-equiv="Content-Type" content="text/html;charset=utf-8" />']
             + [css]
@@ -401,7 +416,7 @@ class OEB2HTMLClassCSSizer(OEB2HTML):
         if not isinstance(elem.tag, str) or namespace(elem.tag) not in (XHTML_NS, SVG_NS):
             p = elem.getparent()
             if p is not None and isinstance(p.tag, str) and namespace(p.tag) in (XHTML_NS, SVG_NS) and elem.tail:
-                return [elem.tail]
+                return [self.prepare_string_for_html(elem.tail)]
             return ['']
 
         # Setup our variables.
@@ -422,7 +437,7 @@ class OEB2HTMLClassCSSizer(OEB2HTML):
         at = ''
         for k, v in attribs.items():
             k = k.split('}')[-1]
-            at += f' {k}="{prepare_string_for_xml(v, attribute=True)}"'
+            at += f' {k}="{escape(v, ATTRIBUTE_ENTITIES)}"'
 
         # Write the tag.
         text.append(f'<{tag}{at}')
@@ -456,6 +471,29 @@ def find_tests() -> unittest.TestSuite:
     import unittest
 
     class OEB2HTMLTest(unittest.TestCase):
+        def test_txt_image_reference(self) -> None:
+            from unittest.mock import Mock
+
+            c = OEB2HTML()
+            c.images = {'cover.png': '000000.png', 'map.png': '000001.png'}
+            page = Mock()
+            page.abshref.side_effect = lambda href: href
+            root = etree.Element(XHTML('body'))
+            img = etree.SubElement(root, XHTML('img'), srcset='images/000000.png 1x, map.png 2x')
+            other = etree.SubElement(root, XHTML('img'), src='cover.png', srcset='map.png 2x')
+            empty = etree.SubElement(root, XHTML('img'), src='')
+            c.set_missing_image_sources(root, page)
+            self.assertEqual(img.get('src'), 'map.png')
+            self.assertEqual(other.get('src'), 'cover.png')
+            self.assertIsNone(empty.get('src'))
+
+            c.images = {'small.png': '000000.png', 'big.png': '000001.png'}
+            for srcset in ('small.png 100w, big.png 800w', 'big.png 2x, small.png', 'small.png .5x, big.png'):
+                root = etree.Element(XHTML('body'))
+                img = etree.SubElement(root, XHTML('img'), srcset=srcset)
+                c.set_missing_image_sources(root, page)
+                self.assertEqual(img.get('src'), 'big.png', srcset)
+
         def test_inline_style_urls(self) -> None:
             c = OEB2HTMLInlineCSSizer()
             c.images = {'OEBPS/img/art.png': '000000.png'}
@@ -488,5 +526,44 @@ def find_tests() -> unittest.TestSuite:
 
             text = ''.join(OEB2HTMLNoCSSizer().dump_text(root, cast('Stylizer', FakeStylizer()), cast('Manifest.Item', None)))
             self.assertEqual(text, '<p>Please do not &amp; leave.</p>')
+
+        def test_text_after_comment(self) -> None:
+            from typing import cast
+
+            from lxml import etree
+
+            root = etree.fromstring(f'<p xmlns="{XHTML_NS}">a<!-- c --> 1 &lt; 2 &amp; b</p>')
+            for cls in (OEB2HTMLNoCSSizer, OEB2HTMLInlineCSSizer, OEB2HTMLClassCSSizer):
+                with self.subTest(cls=cls.__name__):
+                    text = cls().dump_text(root[0], cast('Stylizer', None), cast('Manifest.Item', None))
+                    self.assertEqual(''.join(text), ' 1 &lt; 2 &amp; b')
+
+        def test_literal_entity_text(self) -> None:
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            from calibre.ebooks.conversion.plumber import Plumber
+            from calibre.utils.logging import DevNull
+            from calibre.utils.zipfile import ZipFile
+
+            with TemporaryDirectory() as tdir:
+                src, dest = Path(tdir) / 'input.html', Path(tdir) / 'output.htmlz'
+                src.write_text(
+                    '<html><head><title>&amp;copy;</title></head><body><p title="&amp;amp;" style="font-family: \'a&amp;amp;&lt;b\'">'
+                    '&amp;lt;b&amp;gt; &amp;#60; &lt; "</p></body></html>',
+                    encoding='utf-8',
+                )
+                for css_type in ('class', 'tag', 'inline'):
+                    with self.subTest(css_type=css_type):
+                        plumber = Plumber(str(src), str(dest), DevNull())
+                        plumber.merge_ui_recommendations([('htmlz_css_type', css_type, 3)])
+                        plumber.run()
+                        with ZipFile(str(dest)) as zf:
+                            html = zf.read('index.html').decode('utf-8')
+                        self.assertIn('<title>&amp;copy;</title>', html)
+                        self.assertIn('title="&amp;amp;"', html)
+                        self.assertIn('&amp;lt;b&amp;gt; &amp;#60; &lt; "', html)
+                        if css_type == 'inline':
+                            self.assertIn('a&amp;amp;&lt;b', html)
 
     return unittest.defaultTestLoader.loadTestsFromTestCase(OEB2HTMLTest)

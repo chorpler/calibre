@@ -45,8 +45,8 @@ from calibre.db.notes.connect import copy_marked_up_text
 from calibre.db.page_count import MaintainPageCounts
 from calibre.db.search import Search
 from calibre.db.tables import VirtualTable, is_safe_file_name
-from calibre.db.utils import type_safe_sort_key_function
-from calibre.db.write import get_series_values, sqlite_datetime, uniq
+from calibre.db.utils import current_day, type_safe_sort_key_function
+from calibre.db.write import get_series_values, split_item_name, sqlite_datetime, uniq
 from calibre.ebooks import check_ebook_format
 from calibre.ebooks.metadata import author_to_author_sort, string_to_authors, title_sort
 from calibre.ebooks.metadata.book.base import Metadata
@@ -256,6 +256,7 @@ class Cache:
         self.link_maps_cache = {}
         self.extra_files_cache = {}
         self.vls_for_books_cache = None
+        self.vls_for_books_day = None
         self.vls_for_books_lib_in_process = None
         self.vls_cache_lock = Lock()
         self.dirtied_sequence = 0
@@ -277,7 +278,8 @@ class Cache:
 
         self._search_api = Search(self, 'saved_searches', self.field_metadata.get_search_terms())
         self.initialize_dynamic()
-        self.initialize_fts()
+        # The indexing jobs need the fields, so they are started by init()
+        self.initialize_fts(start_pool=False)
 
     @property
     def new_api(self) -> Cache:
@@ -588,18 +590,20 @@ class Cache:
         if self.backend.prefs['update_all_last_mod_dates_on_start']:
             self.update_last_modified(self.all_book_ids())
             self.backend.prefs.set('update_all_last_mod_dates_on_start', False)
+        if self.fts_queue_thread is None and self.is_fts_enabled():
+            self.start_fts_pool()
 
     _init = init
 
     # FTS API {{{
-    def initialize_fts(self) -> FTS | None:
+    def initialize_fts(self, start_pool: bool = True) -> FTS | None:
         self.fts_queue_thread = None
         self.fts_measuring_rate = None
         self.fts_num_done_since_start = 0
         self.fts_job_queue = Queue()
         self.fts_indexing_left = self.fts_indexing_total = 0
         fts = self.backend.initialize_fts(weakref.ref(self))
-        if self.is_fts_enabled():
+        if start_pool and self.is_fts_enabled():
             self.start_fts_pool()
         return fts
 
@@ -820,6 +824,7 @@ class Cache:
         return_text: bool = True,
         *,
         process_each_result: Callable[[FTSSearchResult], FTSSearchResult] | None = None,
+        max_snippets: int = 1,
     ) -> tuple[FTSSearchResult, ...]: ...
     @overload
     def fts_search[T](
@@ -834,6 +839,7 @@ class Cache:
         *,
         result_type: Callable[[Iterator[FTSSearchResult]], T],
         process_each_result: Callable[[FTSSearchResult], FTSSearchResult] | None = None,
+        max_snippets: int = 1,
     ) -> T: ...
     @quiet_write_api  # we need to use write locking as SQLITE gives a locked table error if multiple FTS queries are made at the same time
     def fts_search(
@@ -847,6 +853,7 @@ class Cache:
         return_text: bool = True,
         result_type: Callable[[Iterator[FTSSearchResult]], object] = tuple,
         process_each_result: Callable[[FTSSearchResult], FTSSearchResult] | None = None,
+        max_snippets: int = 1,
     ) -> object:
         return result_type(
             self.backend.fts_search(
@@ -858,6 +865,7 @@ class Cache:
                 return_text=return_text,
                 restrict_to_book_ids=restrict_to_book_ids,
                 process_each_result=process_each_result,
+                max_snippets=max_snippets,
             )
         )
 
@@ -1648,9 +1656,9 @@ class Cache:
         # be done outside of the closure of _get_metadata().
         composite_cache_needs_to_be_cleared = False
         with self.safe_read_lock:
-            vl_cache_was_none = self.vls_for_books_cache is None
+            old_vl_cache = self.vls_for_books_cache
             mi = self._get_metadata(book_id, get_user_categories=get_user_categories)
-            if vl_cache_was_none and self.vls_for_books_cache is not None:
+            if self.vls_for_books_cache is not None and self.vls_for_books_cache is not old_vl_cache:
                 composite_cache_needs_to_be_cleared = True
         if composite_cache_needs_to_be_cleared:
             try:
@@ -3334,13 +3342,21 @@ class Cache:
         :param change_index: When renaming in a series-like field, if the books are moved into an already
             existing series, change their series_index values according to the series_index_auto_increment tweak.
         :param restrict_to_book_ids: An optional set of book ids for which the rename is to be performed, defaults to all books.
+
+        Items whose new name is blank are left unchanged.
         """
         f = self.fields[field]
         affected_books = set()
-        try:
-            sv = f.metadata['is_multiple']['ui_to_list']
-        except TypeError, KeyError, AttributeError:
-            sv = None
+        separators = f.metadata.get('is_multiple')
+
+        def split_name(name: str) -> tuple[str, ...]:
+            # Use the same names as set_field below, so the first one keeps
+            # the original item's id, notes and link.
+            if separators and restrict_to_book_ids is None and separators['ui_to_list'] not in name:
+                # A single, unrestricted rename goes straight to the table.
+                name = name.strip()
+                return (name,) if name else ()
+            return split_item_name(name, separators)
 
         if restrict_to_book_ids is not None:
             # We have a VL. Only change the item name for those books
@@ -3349,7 +3365,9 @@ class Cache:
             id_map = {}
             default_process_map = {}
             for old_id, new_name in item_id_to_new_name_map.items():
-                new_names = tuple(x.strip() for x in new_name.split(sv)) if sv else (new_name,)
+                new_names = split_name(new_name)
+                if not new_names:
+                    continue
                 # Get a list of books in the VL with the item
                 books_with_id = f.books_for(old_id)
                 books_to_process = books_with_id & restrict_to_book_ids
@@ -3414,7 +3432,10 @@ class Cache:
         moved_books = set()
         id_map = {}
         for item_id, new_name in item_id_to_new_name_map.items():
-            new_names = tuple(x.strip() for x in new_name.split(sv)) if sv else (new_name,)
+            new_names = split_name(new_name)
+            if not new_names:
+                id_map[item_id] = item_id
+                continue
             books, new_id = func(item_id, new_names[0], self.backend)
             affected_books.update(books)
             id_map[item_id] = new_id
@@ -4225,7 +4246,8 @@ class Cache:
                 # eventual answer will be correct because get_metadata() will
                 # clear the caches.
                 raise ValueError(_('Recursion detected while processing Virtual library "%s"') % self.vls_for_books_lib_in_process)
-            if self.vls_for_books_cache is None:
+            today = current_day()
+            if self.vls_for_books_cache is None or self.vls_for_books_day != today:
                 libraries = self._pref('virtual_libraries', {})
                 for lib, expr in libraries.items():
                     book = None
@@ -4237,6 +4259,7 @@ class Cache:
                         if book:
                             c[book].append(_('[Error in Virtual library {0}: {1}]').format(lib, str(e)))
                 self.vls_for_books_cache = {b: tuple(sorted(libs, key=sort_key)) for b, libs in c.items()}
+                self.vls_for_books_day = today
         if not book_ids:
             book_ids = self._all_book_ids()
         # book_ids is usually 1 long. The loop will be faster than a comprehension

@@ -80,6 +80,11 @@ SEPARATE_TAGS = [
 ]
 
 
+def curl_quotes(text: str) -> str:
+    # For use in quoted PML code values, which cannot contain double quotes
+    return re.sub(r'(?<![^\s([{])"', '\u201c', text).replace('"', '\u201d')
+
+
 class PMLMLizer:
     def __init__(self, log: Log) -> None:
         self.log = log
@@ -220,9 +225,21 @@ class PMLMLizer:
         text = text.replace('\\\\c \\\\c', '\\c \n\\c\n')
         return text
 
+    def prepare_content(self, text: str, container: _Element | None) -> str:
+        """
+        Prepare text from the book that is inside container. Line breaks are
+        kept if it is preformatted.
+        """
+        from calibre.ebooks.oeb.base import XHTML
+
+        pre = XHTML('pre')
+        if container is not None and (container.tag == pre or next(container.iterancestors(pre), None) is not None):
+            return text.replace('\\', '\\\\')
+        return self.prepare_string_for_pml(text)
+
     def prepare_text(self, text: str) -> str:
         # Replace empty paragraphs with \c pml codes used to denote empty lines.
-        text = re.sub(r'(?<=</p>)\s*<p[^>]*>[\xc2\xa0\s]*</p>', r'\\c\n\\c', text)
+        text = re.sub(r'(?<=</p>)\s*<p[^>]*>[\xa0\s]*</p>', r'\\c\n\\c', text)
         return text
 
     def clean_text(self, text: str) -> str:
@@ -243,7 +260,6 @@ class PMLMLizer:
         )
 
         # Replace bad characters.
-        text = text.replace('\xc2', '')
         text = text.replace('\xa0', ' ')
 
         # Turn all characters that cannot be represented by themself into their
@@ -283,7 +299,7 @@ class PMLMLizer:
         if not isinstance(elem.tag, str) or namespace(elem.tag) != XHTML_NS:
             p = elem.getparent()
             if p is not None and isinstance(p.tag, str) and namespace(p.tag) == XHTML_NS and elem.tail:
-                return [elem.tail]
+                return [self.prepare_content(elem.tail, elem.getparent())]
             return []
 
         text = []
@@ -292,7 +308,7 @@ class PMLMLizer:
 
         if style['display'] in ('none', 'oeb-page-head', 'oeb-page-foot') or style['visibility'] == 'hidden':
             if hasattr(elem, 'tail') and elem.tail:
-                return [elem.tail]
+                return [self.prepare_content(elem.tail, elem.getparent())]
             return []
 
         tag = barename(elem.tag)
@@ -346,7 +362,7 @@ class PMLMLizer:
                     toc_title, toc_depth = self.toc[toc_page].get(toc_x, (None, 0))
                     if toc_title:
                         toc_depth = max(min(toc_depth, 4), 0)
-                        text.append(rf'\C{toc_depth}="{toc_title}"')
+                        text.append(rf'\C{toc_depth}="{curl_quotes(toc_title)}"')
 
         # Process style information that needs holds a single tag.
         # Commented out because every page in an OEB book starts with this style.
@@ -389,10 +405,12 @@ class PMLMLizer:
                 tags.append(style_tag)
 
         # margin left
+        indent = ''
         try:
             mms = int(float(style.marginLeft) * 100 / style.height)
             if mms:
-                text.append(rf'\T="{mms}%"')
+                indent = rf'\T="{mms}%"'
+                text.append(indent)
         except Exception:
             pass
 
@@ -404,13 +422,21 @@ class PMLMLizer:
         except Exception:
             pass
 
+        content_start = len(text)
+
         # Process text within this tag.
         if hasattr(elem, 'text') and elem.text:
-            text.append(self.prepare_string_for_pml(elem.text))
+            text.append(self.prepare_content(elem.text, elem))
 
         # Process inner tags
         for item in elem:
             text += self.dump_text(item, stylizer, page, tag_stack + tags)
+
+        # An indent applies only to its own line, so repeat it on every line of
+        # preformatted text
+        if indent and tag == 'pre':
+            content = ''.join(text[content_start:])
+            text[content_start:] = [re.sub(r'\n(?![ \t]*(?:$|\n|\\[cr]))', lambda m: '\n' + indent, content)]
 
         # Close opened tags.
         tags.reverse()
@@ -424,7 +450,7 @@ class PMLMLizer:
 
         # Process text after this tag but not within another.
         if hasattr(elem, 'tail') and elem.tail:
-            text.append(self.prepare_string_for_pml(elem.tail))
+            text.append(self.prepare_content(elem.tail, elem.getparent()))
 
         return text
 

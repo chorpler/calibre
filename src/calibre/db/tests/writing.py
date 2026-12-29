@@ -549,6 +549,29 @@ class WritingTest(BaseTest):
 
     # }}}
 
+    def test_restore_long_library_path(self) -> None:  # {{{
+        "Test restoring a library whose temporary restore folder exceeds the path length limit on Windows"
+        from calibre.db.restore import Restore
+
+        library_path = self.cloned_library
+        cache = self.init_cache(library_path)
+        cache.dump_metadata(cache.all_book_ids())
+        cache.close()
+        parent = os.path.dirname(library_path)
+        # The library stays usable on Windows, but restore creates a folder next
+        # to it with a name longer than one character, which is over the limit
+        long_parent = os.path.join(parent, 'x' * max(1, 72 - len(parent)))
+        os.mkdir(long_parent)
+        moved = os.path.join(long_parent, 'l')
+        os.rename(library_path, moved)
+        restorer = Restore(moved)
+        restorer.run()
+        self.assertIsNone(restorer.tb, restorer.tb)
+        # Book 3 has no folder, so there is nothing to restore it from
+        self.assertEqual(self.init_cache(moved).all_book_ids(), {1, 2})
+
+    # }}}
+
     def test_set_cover(self) -> None:  # {{{
         "Test setting of cover"
         cache = self.init_cache()
@@ -733,6 +756,46 @@ class WritingTest(BaseTest):
             self.assertEqual(c.field_for('series_index', 2), 9)
 
     # }}}
+
+    def test_rename_items_ignore_empty_parts(self) -> None:
+        cache = self.init_cache()
+        cache.set_field('tags', {1: ('Fiction', 'Short'), 2: ('Fiction',)})
+        tag_id = cache.get_item_id('tags', 'Fiction')
+        assert tag_id is not None
+        cache.set_notes_for('tags', tag_id, '<p>Notes</p>')
+        cache.set_link_map('tags', {'Fiction': 'https://example.org/fiction'})
+        changed, ids = cache.rename_items('tags', {tag_id: ' , Modern  Art, , New, '})
+        self.assertEqual(changed, {1, 2})
+        self.assertEqual(ids[tag_id], tag_id)
+        for db in (cache, self.init_cache()):
+            self.assertEqual(db.get_item_id('tags', 'Modern Art'), tag_id)
+            self.assertEqual(db.field_for('tags', 1), ('Modern Art', 'Short', 'New'))
+            self.assertEqual(db.notes_for('tags', tag_id), '<p>Notes</p>')
+            self.assertEqual(db.link_for('tags', tag_id), 'https://example.org/fiction')
+
+        self.assertEqual(cache.rename_items('tags', {tag_id: ' , , '}), (set(), {tag_id: tag_id}))
+        self.assertEqual(cache.rename_items('tags', {tag_id: ', '}, restrict_to_book_ids={1}), (set(), {}))
+        changed, ids = cache.rename_items('tags', {tag_id: ', Winter  Art'}, restrict_to_book_ids={1})
+        self.assertEqual(changed, {1})
+        self.assertEqual(ids[tag_id], cache.get_item_id('tags', 'Winter Art'))
+        self.assertEqual(cache.field_for('tags', 1), ('Winter Art', 'Short', 'New'))
+        self.assertEqual(cache.field_for('tags', 2), ('Modern Art', 'New'))
+
+        # Fields with a single value cannot be renamed to blank either
+        for field in ('series', 'publisher'):
+            name = cache.field_for(field, 2)
+            item_id = cache.get_item_id(field, name)
+            assert item_id is not None
+            for books in (None, {2}):
+                self.assertEqual(cache.rename_items(field, {item_id: '  '}, restrict_to_book_ids=books)[0], set())
+            self.assertEqual(cache.field_for(field, 2), name)
+
+        # An ordinary single rename must not merge two distinct spellings.
+        short_id = cache.get_item_id('tags', 'Short')
+        assert short_id is not None
+        cache.rename_items('tags', {short_id: 'Modern  Art'})
+        self.assertEqual(cache.get_item_id('tags', 'Modern  Art'), short_id)
+        self.assertEqual(cache.get_item_id('tags', 'Modern Art'), tag_id)
 
     def test_rename_items(self) -> None:  # {{{
         "Test renaming of many-(many,one) items"
@@ -1267,6 +1330,59 @@ class WritingTest(BaseTest):
         self.assertEqual(['a2', 'a', 'b', 'c', 'd'], [x['uuid'] for x in merged])
 
     # }}}
+
+    def test_annotation_edit_backup(self) -> None:
+        from calibre.ebooks.metadata.opf2 import OPF
+        from calibre.utils.date import EPOCH
+
+        cache = self.init_cache()
+        cache.dump_metadata()
+        stamp = EPOCH.isoformat()
+        note = {'timestamp': stamp, 'type': 'highlight', 'uuid': 'h', 'notes': 'original'}
+        mark = {'timestamp': stamp, 'type': 'bookmark', 'title': 'Chapter'}
+        cache.set_annotations_for_book(1, 'FMT1', [(note, 0)])
+        cache.set_annotations_for_book(2, 'FMT1', [(mark, 0)])
+        cache.set_annotations_for_book(3, 'FMT1', [({**note, 'uuid': 'bad'}, 0)])
+
+        def backup(*expected: int) -> None:
+            cache.check_dirtied_annotations()
+            self.assertEqual(set(cache.dirtied_cache), set(expected))
+            cache.dump_metadata()
+            self.assertFalse(cache.dirtied_cache)
+
+        def read(book_id: int) -> list[dict[str, object]]:
+            raw = cache.read_backup(book_id)
+            assert raw is not None
+            result = []
+            for entry in OPF(BytesIO(raw)).read_annotations():
+                annotation = entry['annotation']
+                assert isinstance(annotation, dict)
+                result.append(annotation)
+            return result
+
+        backup(1, 2, 3)
+        ids = {row['book_id']: row['id'] for row in cache.all_annotations()}
+        missing = max(ids.values()) + 1
+        cache.update_annotations({missing: note.copy()})
+        cache.delete_annotations([missing])
+        backup()
+
+        cache.update_annotations({ids[1]: {**note, 'notes': 'edited'}})
+        backup(1)
+        self.assertEqual(read(1)[0]['notes'], 'edited')
+        self.assertEqual(read(2), [mark])
+
+        # Unreadable rows are deleted outright, while valid ones retain a removal marker.
+        cache.backend.execute("UPDATE annotations SET annot_data='{' WHERE id=?", (ids[3],))
+        cache.delete_annotations(iter((ids[1], ids[2], ids[3], missing)))
+        self.assertFalse(cache.book_ids_for_annotations([ids[3]]))
+        backup(1, 2, 3)
+        self.assertTrue(read(1)[0]['removed'])
+        self.assertEqual(read(1)[0]['uuid'], note['uuid'])
+        self.assertTrue(read(2)[0]['removed'])
+        self.assertEqual(read(2)[0]['title'], mark['title'])
+        self.assertFalse(read(3))
+        backup()
 
     def test_changed_events(self) -> None:  # {{{
         def ae(l: object, r: object) -> None:

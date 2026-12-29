@@ -4,6 +4,7 @@ import glob
 import os
 import re
 import textwrap
+from bisect import bisect_right
 from typing import IO, TYPE_CHECKING
 
 from calibre.customize.conversion import InputFormatPlugin, OptionRecommendation
@@ -100,8 +101,6 @@ class RTFInput(InputFormatPlugin):
             # Indent resulting XML.
             # Default is 0 (no indent).
             indent=indent_out,
-            # Form lists from RTF. Default is 1.
-            form_lists=1,
             # Convert headings to sections. Default is 0.
             headings_to_sections=1,
             # Group paragraphs with the same style name. Default is 1.
@@ -223,6 +222,67 @@ class RTFInput(InputFormatPlugin):
         with open('styles.css', 'ab') as f:
             f.write(css.encode('utf-8'))
 
+    def merge_cells(self, doc: _Element) -> None:
+        """
+        Set the colspan and rowspan of table cells from the positions of their
+        right edges and their merge flags, removing the cells merged into others
+        """
+        for table in doc.xpath('//*[local-name()="table"]'):
+            rows: list[list[tuple[float, str, _Element]]] = []
+            for row in table.xpath('./*[local-name()="row"]'):
+                cells = row.xpath('./*[local-name()="cell"]')
+                layout: list[str] = []
+                for x in row.xpath('./*[local-name()="row-layout"]'):
+                    layout = x.get('cells').split(';')
+                    row.remove(x)
+                # Rows whose definition does not match their cells are unchanged
+                if len(layout) != len(cells):
+                    rows.append([])
+                    continue
+                entries: list[tuple[float, str, _Element]] = []
+                for spec, cell in zip(layout, cells):
+                    edge, _, flags = spec.partition(':')
+                    if 'h' in flags and entries and 'H' in entries[-1][1]:
+                        self.move_cell_content(cell, entries[-1][2])
+                        entries[-1] = (float(edge), entries[-1][1], entries[-1][2])
+                    else:
+                        entries.append((float(edge), flags, cell))
+                rows.append(entries)
+
+            # The columns are delimited by the right edges of all cells, edges
+            # that are very close together are the same column
+            columns: list[float] = []
+            for edge in sorted(edge for row in rows for edge, _, _ in row):
+                if not columns or edge - columns[-1] > 1.5:
+                    columns.append(edge)
+
+            # The cells that can be continued by the row below, by their columns
+            above: dict[tuple[int, int], _Element] = {}
+            for row in rows:
+                start, current = 0, {}
+                for edge, flags, cell in row:
+                    end = max(start + 1, bisect_right(columns, edge))
+                    origin = above.get((start, end)) if 'v' in flags else None
+                    if origin is not None:
+                        origin.set('rowspan', str(int(origin.get('rowspan', '1')) + 1))
+                        self.move_cell_content(cell, origin)
+                        current[start, end] = origin
+                    else:
+                        if end - start > 1:
+                            cell.set('colspan', str(end - start))
+                        if 'V' in flags:
+                            current[start, end] = cell
+                    start = end
+                above = current
+
+    def move_cell_content(self, source: _Element, dest: _Element) -> None:
+        # Merged cells are normally empty
+        if ''.join(source.itertext()).strip() or source.xpath('.//*[local-name()="pict" or local-name()="field"]'):
+            dest.extend(list(source))
+        row = source.getparent()
+        assert row is not None  # cells are always in a row
+        row.remove(source)
+
     def convert_borders(self, doc: _Element) -> dict[str, str]:
         border_styles = []
         style_map = {}
@@ -254,6 +314,7 @@ class RTFInput(InputFormatPlugin):
         from calibre.ebooks.metadata.meta import get_metadata
         from calibre.ebooks.metadata.opf2 import OPFCreator
         from calibre.ebooks.rtf.input import InlineClass
+        from calibre.ebooks.rtf.lists import form_lists
         from calibre.ebooks.rtf2xml.ParseRtf import RtfInvalidCodeException
         from calibre.utils.xml_parse import safe_xml_fromstring
 
@@ -276,6 +337,8 @@ class RTFInput(InputFormatPlugin):
 
         self.log('Parsing XML...')
         doc = safe_xml_fromstring(xml)
+        self.merge_cells(doc)
+        form_lists(doc)
         border_styles = self.convert_borders(doc)
         for pict in doc.xpath('//rtf:pict[@num]', namespaces={'rtf': 'http://rtf2xml.sourceforge.net/'}):
             num = int(pict.get('num'))
@@ -334,9 +397,13 @@ class RTFInput(InputFormatPlugin):
 def find_tests() -> unittest.TestSuite:
     import unittest
     from optparse import Values
+    from unittest.mock import patch
+
+    from lxml import etree
 
     from calibre import CurrentDir
     from calibre.ptempfile import TemporaryDirectory
+    from calibre.utils.logging import DevNull
     from calibre.utils.xml_parse import safe_xml_fromstring
 
     def rtf(code_page: str, body: str, fonts: str = '{\\f0\\fnil Font;}', deff: int = 0) -> str:
@@ -483,6 +550,263 @@ def find_tests() -> unittest.TestSuite:
             paras = root.xpath(f'//*[local-name()="para"][{outside_notes}]')
             self.assertEqual([''.join(p.xpath(f'.//text()[{outside_notes}]')) for p in paras], ['Alpha1after one.', 'Beta2after two.'])
             self.assertEqual([''.join(n.itertext()) for n in root.xpath('//*[local-name()="footnote"]')], ['Note A.', 'Note B.'])
+
+        def footnotes(self, body: str) -> tuple[list[str], list[str]]:
+            # the text of the body paragraphs and of the footnotes, with
+            # reference markers shown as ^number
+            root = safe_xml_fromstring(convert_xml(rtf('1252', body)))
+            for x in root.xpath('//*[@footnote-marker]'):
+                x.text = '^' + (x.text or '')
+            outside = 'not(ancestor::*[local-name()="footnote"])'
+            paras = [''.join(p.xpath(f'.//text()[{outside}]')) for p in root.xpath(f'//*[local-name()="para"][{outside}]')]
+            return paras, [''.join(n.itertext()) for n in root.xpath('//*[local-name()="footnote"]')]
+
+        def test_footnotes_in_following_group(self) -> None:
+            body = 'Alpha\\footnote{Note A.} after one.\\par\n\\pard Beta\\footnote{\\pard\\plain Note B.\\par More.} after two.\\par\n\\pard C\\footnote{}.'
+            self.assertEqual(self.footnotes(body), (['Alpha^1 after one.', 'Beta^2 after two.', 'C^3.'], ['^1 Note A.', '^2 Note B.More.', '^3 ']))
+
+        def test_footnotes_marked_by_source(self) -> None:
+            body = 'A{\\super\\chftn}\\footnote{Note.} B\\footnote{\\chftn  Own.} C'
+            self.assertEqual(self.footnotes(body), (['A^1 B^2 C'], ['^1 Note.', '^2 Own.']))
+            body = 'A*{\\footnote * Note.} B'
+            self.assertEqual(self.footnotes(body), (['A* B'], ['* Note.']))
+
+        def test_footnotes_starting_with_group(self) -> None:
+            for note, expected in (
+                ('{\\i Ibid}, p. 4.', 'Ibid, p. 4.'),
+                ('{\\super\\chftn} Note.', '^1 Note.'),
+                ('{\\pard One\\par}{\\pard Two}', 'OneTwo'),
+            ):
+                for prefix in ('', '\\cs1\\super\\up6 ', '\\fs16\\lang1033 '):
+                    self.assertEqual(self.footnotes('A{' + prefix + '\\footnote ' + note + '} B'), (['A B'], [expected]), prefix + note)
+
+        def test_footnote_group_formatting(self) -> None:
+            for body in ('A\\footnote{\\i Note {\\b bold} tail} B', 'A{\\super\\chftn}\\footnote{\\i\\chftn  Note {\\b bold} tail} B'):
+                root = safe_xml_fromstring(convert_xml(rtf('1252', body)))
+                italic = ''.join(root.xpath('//*[local-name()="footnote"]//*[@italics="true"]//text()'))
+                self.assertTrue(italic.endswith('Note bold tail'), italic)
+                self.assertEqual(self.footnotes(body)[0], ['A^1 B'], body)
+
+        def test_footnote_marker_without_group(self) -> None:
+            # \chftn must not turn the text that follows it into a marker
+            for note in ('{\\footnote\\chftn  N {x} y}', '\\footnote{\\chftn  N {x} y}'):
+                body = 'A\\chftn' + note + ' B{x} C'
+                self.assertEqual(self.footnotes(body), (['A^1 Bx C'], ['^1 N x y']), body)
+
+        def test_footnote_separation_brackets(self) -> None:
+            from calibre.ebooks.rtf2xml.check_brackets import CheckBrackets
+            from calibre.ebooks.rtf2xml.footnote import Footnote
+
+            separate_footnotes = Footnote.separate_footnotes
+            results: list[tuple[bool, str]] = []
+
+            def separate_and_check(self: Footnote) -> None:
+                separate_footnotes(self)
+                results.append(CheckBrackets(file=getattr(self, '_Footnote__file')).check_brackets())
+
+            # unbalanced brackets here do not necessarily change the output
+            with patch.object(Footnote, 'separate_footnotes', separate_and_check):
+                convert(rtf('1252', 'A\\footnote{\\i N {\\b x}} B{\\footnote M {y}} C'))
+            self.assertEqual(results, [(True, 'Brackets match!')])
+
+        def test_footnote_in_table(self) -> None:
+            body = '\\trowd\\cellx2000\\intbl\\clbrdrt\\brdrs A\\footnote{Note.} B\\cell\\row\\pard C\\footnote{Other.}'
+            self.assertEqual(self.footnotes(body), (['A^1 B', 'C^2'], ['^1 Note.', '^2 Other.']))
+
+        def test_endnotes(self) -> None:
+            for body in ('A{\\footnote\\ftnalt N.}', 'A\\footnote{\\ftnalt N.}', 'A\\footnote\\ftnalt{N.}', 'A\\footnote{\\pard\\ftnalt N.}'):
+                root = safe_xml_fromstring(convert_xml(rtf('1252', body + ' B')))
+                self.assertEqual([n.get('type') for n in root.xpath('//*[local-name()="footnote"]')], ['endnote'], body)
+
+        def test_body_starting_with_nested_groups(self) -> None:
+            for body in (
+                '{\\b {\\line }a} b',
+                '{{\\i }a} b',
+                '{{\\b }\\pard a} b',
+                '{{\\b }\\trowd\\cellx2000\\pard\\intbl a\\cell\\row}\\pard b',
+            ):
+                root = safe_xml_fromstring(convert_xml('{\\rtf1\\ansi{\\fonttbl{\\f0\\fnil Font;}}\n' + body + '\\par\n}'))
+                self.assertEqual(' '.join(root.xpath('//*[local-name()="body"]//text()')).split(), ['a', 'b'], body)
+            # the formatting of the first paragraph when there are no groups before it
+            root = safe_xml_fromstring(convert_xml('{\\rtf1\\ansi\\pard\\qc a\\par}'))
+            self.assertEqual(root.xpath('//*[local-name()="body"]//*[local-name()="paragraph-definition"]/@align'), ['cent'])
+
+        def test_header_groups_before_the_body(self) -> None:
+            # paragraph and row definitions in unknown groups of the header
+            # must not start the body
+            for group in ('{\\foo{\\bar }\\pard}', '{\\foo{\\bar{\\baz }}\\pard}', '{\\foo{\\bar }\\trowd}'):
+                rtf_text = '{\\rtf1\\ansi{\\fonttbl{\\f0 Font;}}' + group + '{\\info{\\title T}}\\pard a\\par}'
+                root = safe_xml_fromstring(convert_xml(rtf_text), recover=False)
+                self.assertEqual(root.xpath('//*[local-name()="title"]//text()'), ['T'], group)
+                self.assertEqual(''.join(root.xpath('//*[local-name()="body"]//text()')).strip(), 'a', group)
+
+        def test_lists(self) -> None:
+            def levels(nfc: int, start: int = 1) -> str:
+                return ''.join(f"{{\\listlevel\\levelnfc{nfc}\\levelstartat{start}{{\\leveltext\\'01-;}}\\li{720 * x}}}" for x in range(1, 4))
+
+            def li(ls: int, marker: str, text: str, level: int = 0) -> str:
+                listtext = f'{{\\listtext {marker}\\tab}}' if marker else ''
+                return f'\\pard\\ls{ls}\\ilvl{level}\\fi-360\\li{720 * (level + 1)} {listtext}{{{text}}}\\par\n'
+
+            # decimal, bullet, lower roman and lower letter lists, the last
+            # override is a second one for the decimal list
+            lists = ''.join(f'{{\\list{levels(nfc)}\\listid{i}}}' for i, nfc in enumerate((0, 23, 2, 4), 1))
+            overrides = ''.join(f'{{\\listoverride\\listid{i}\\listoverridecount0\\ls{ls}}}' for ls, i in enumerate((1, 2, 3, 4, 1), 1))
+            preamble = f'{{\\rtf1\\ansi{{\\fonttbl{{\\f0 A;}}}}{{\\*\\listtable{lists}}}{{\\*\\listoverridetable{overrides}}}\n'
+
+            def html(body: str) -> str:
+                with TemporaryDirectory() as tdir, CurrentDir(tdir):
+                    with open('input.rtf', 'w') as f:
+                        f.write(preamble + body + '}')
+                    plugin = RTFInput(None)
+                    with open('input.rtf', 'rb') as stream:
+                        plugin.convert(stream, Values({'input_encoding': None, 'debug_pipeline': None}), 'rtf', DevNull(), {})
+                    with open('index.xhtml', 'rb') as f:
+                        root = safe_xml_fromstring(f.read())
+                for elem in root.iter('{*}*'):
+                    for attr in ('class', 'id'):
+                        elem.attrib.pop(attr, None)
+                elem = root.find('{*}body')
+                assert elem is not None
+                ans = etree.tostring(elem, encoding='unicode')
+                ans = re.sub(r'<br[^>]*/>|</?(body|span)[^>]*>| xmlns(:\w+)?="[^"]*"', '', ans)
+                # the section and paragraph wrappers
+                return re.sub(r'\s*\n\s*', '', ans).removeprefix('<div>').removesuffix('</div>')
+
+            def items(*texts: str) -> str:
+                return ''.join(f'<li><div>{x}</div></li>' for x in texts)
+
+            def para(text: str) -> str:
+                return f'<div><p>{text}</p></div>'
+
+            # nesting and text after a list
+            self.assertEqual(
+                html(li(1, '1.', 'a') + li(2, '-', 'b', 1) + li(2, '-', 'c', 1) + li(1, '2.', 'd') + '\\pard e\\par'),
+                '<ol><li><div>a</div><ul style="list-style-type: &quot;- &quot;">' + items('b', 'c') + '</ul></li>' + items('d') + '</ol>' + para('e'),
+            )
+            # paragraphs and tables inside items
+            table = '\\trowd\\cellx5000\\pard\\intbl c\\cell\\row\n'
+            self.assertEqual(
+                html(li(1, '1.', 'a') + '\\pard\\li720 b\\par' + table + '\\pard\\li720 d\\par' + li(1, '2.', 'e')),
+                f'<ol><li><div>a</div>{para("b")}<table><tr><td>{para("c")}</td></tr></table>{para("d")}</li>{items("e")}</ol>',
+            )
+            # numbering continues after a paragraph that is not part of the list
+            self.assertEqual(
+                html(li(1, '1.', 'a') + '\\pard b\\par' + li(1, '2.', 'c') + li(1, '7.', 'd')),
+                f'<ol>{items("a")}</ol>{para("b")}<ol start="2">{items("c")}<li value="7"><div>d</div></li></ol>',
+            )
+            # reversed lists and lists that start again
+            self.assertEqual(html(li(1, '2.', 'a') + li(5, '1.', 'b')), f'<ol reversed="reversed">{items("a", "b")}</ol>')
+            self.assertEqual(html(li(1, '1.', 'a') + li(5, '1.', 'b')), f'<ol>{items("a")}</ol><ol>{items("b")}</ol>')
+            # number formats
+            self.assertEqual(
+                html(li(3, '(iv)', 'a') + li(4, 'aa)', 'b')),
+                f'<ol style="list-style-type: lower-roman" start="4">{items("a")}</ol><ol style="list-style-type: lower-alpha" start="27">{items("b")}</ol>',
+            )
+            # without the marker text the numbers are counted
+            self.assertEqual(
+                html(li(1, '', 'a') + li(1, '', 'b') + '\\pard c\\par' + li(1, '', 'd')),
+                f'<ol>{items("a", "b")}</ol>{para("c")}<ol start="3">{items("d")}</ol>',
+            )
+            # LibreOffice writes the paragraph formatting after the marker text
+            self.assertEqual(html('\\pard\\plain{\\listtext 1.\\tab}\\ilvl0\\ls1\\li720{a}\\par'), f'<ol>{items("a")}</ol>')
+
+        def body_of(self, body: str) -> _Element:
+            # parsed strictly, as a lenient parser hides mis-nested tags
+            root = safe_xml_fromstring(convert_xml('{\\rtf1\\ansi{\\fonttbl{\\f0 Font;}}' + body + '\\par}'), recover=False)
+            return root.xpath('//*[local-name()="body"]')[0]
+
+        def test_formatting_of_groups_starting_the_body(self) -> None:
+            body = self.body_of('{\\b {\\line }a} b')
+            self.assertEqual(body.xpath('.//*[@bold="true"]//text()'), ['a'])
+            self.assertEqual(len(body.xpath('.//*[local-name()="hardline-break"]')), 1)
+            body = self.body_of('{{\\b }{\\i\\pard\\qc a}} b')
+            self.assertEqual(body.xpath('.//*[@italics="true"]//text()'), ['a'])
+            self.assertEqual(body.xpath('.//*[local-name()="paragraph-definition"]/@align'), ['cent'])
+
+        def test_content_before_the_first_text(self) -> None:
+            for before, xpath in (
+                ('{\\b {\\field{\\*\\fldinst HYPERLINK "u"}{\\fldrslt a}}}', './/*[local-name()="field"][@type="hyperlink"]'),
+                ('{{\\*\\bkmkstart k}{\\*\\bkmkend k}a}', './/*[local-name()="field"][@type="bookmark-start"]'),
+                ('{\\tab a}', './/*[local-name()="para"]'),
+                ('{\\footnote n}a', './/*[local-name()="footnote"]'),
+            ):
+                self.assertTrue(self.body_of(before + ' b').xpath(xpath), before)
+
+        def test_internal_hyperlinks(self) -> None:
+            # with and without a space after the anchor, quoted or not
+            for instruction in ('"a_1"', '"a_1" ', 'a_1', 'a_1 ', '"a_1" \\\\o "tip" \\\\t "_blank"'):
+                body = self.body_of('{\\field{\\*\\fldinst {HYPERLINK \\\\l ' + instruction + '}}{\\fldrslt go}}')
+                field = body.xpath('.//*[local-name()="field"][@type="hyperlink"]')[0]
+                self.assertEqual((field.get('link'), field.get('argument')), ('a_1', None), instruction)
+
+        def test_section_before_the_body(self) -> None:
+            for before in ('{{\\b }\\sectd a}', '{\\b }\\sect\\tab a', '{\\b }\\sect{\\footnote n}a', '\\sectd a'):
+                body = self.body_of(before + ' b')
+                self.assertEqual(len(body.xpath('.//*[local-name()="section"]')), 1, before)
+                self.assertEqual(''.join(body.xpath('.//text()[not(ancestor::*[local-name()="footnote"])]')).split(), ['a', 'b'], before)
+
+        def test_footnotes_and_unterminated_tables(self) -> None:
+            # footnotes must not inherit \intbl from the last body paragraph
+            row = '\\trowd\\cellx2000\\pard\\intbl a\\cell\\row'
+            for body in (row + ' {\\footnote n}', '{' + row + ' b}{\\footnote n}', '\\trowd\\cellx2000\\pard\\intbl a{\\footnote n}\\cell\\row'):
+                root = self.body_of(body)
+                self.assertEqual(len(root.xpath('.//*[local-name()="table"]')), 1, body)
+                self.assertEqual(root.xpath('.//*[local-name()="footnote"]//text()'), ['n'], body)
+
+        def test_spaces_before_a_table(self) -> None:
+            row = '\\trowd\\cellx2000\\pard\\intbl a\\cell\\row'
+            for before in ('T\\par\\pard  ', '{T\\par\\pard} ', '{T\\par\\pard} {\\b ', row + '  '):
+                body = self.body_of(before + row + ('}' if before.endswith('{\\b ') else '') + '\\pard b')
+                cells = body.xpath('.//*[local-name()="cell"]')
+                self.assertEqual([''.join(x.itertext()).strip() for x in cells], ['a'] * (before.count('a\\cell') + 1), before)
+            # other spaces are kept
+            for text in ('a\\par  b', 'a\\par {\\b  }b', 'a\\par  {\\b b}'):
+                body = self.body_of(text)
+                self.assertEqual(''.join(body.xpath('(.//*[local-name()="para"])[2]//text()')), ' b', text)
+
+        def spans(self, rtf_body: str) -> list[list[tuple[str, str | None, str | None]]]:
+            plugin = RTFInput(None)
+            body = self.body_of(rtf_body + '\\pard ')
+            plugin.merge_cells(body)
+            self.assertFalse(body.xpath('.//*[local-name()="row-layout"]'))
+            return [
+                [(''.join(c.itertext()).strip(), c.get('colspan'), c.get('rowspan')) for c in row.xpath('./*[local-name()="cell"]')]
+                for row in body.xpath('.//*[local-name()="row"]')
+            ]
+
+        def test_merged_table_cells(self) -> None:
+            def row(definition: str, *cells: str) -> str:
+                return '\\trowd' + definition + ''.join(f'\\pard\\intbl {x}\\cell ' for x in cells) + '\\row '
+
+            three = '\\cellx1000\\cellx2000\\cellx3000'
+            # horizontally merged cells, as one wide cell or as several cells
+            for first in (row('\\cellx2000\\cellx3000', 'a', 'b'), row('\\clmgf\\cellx1000\\clmrg\\cellx2000\\cellx3000', 'a', '', 'b')):
+                self.assertEqual(self.spans(first + row(three, 'c', 'd', 'e'))[0], [('a', '2', None), ('b', None, None)], first)
+            # vertically merged cells, including a wide one
+            wide = row('\\clvmgf\\cellx2000\\cellx3000', 'a', 'b') + row('\\clvmrg\\cellx2000\\cellx3000', '', 'c')
+            self.assertEqual(
+                self.spans(wide + row(three, 'd', 'e', 'f')),
+                [[('a', '2', '2'), ('b', None, None)], [('c', None, None)], [('d', None, None), ('e', None, None), ('f', None, None)]],
+            )
+            # text in a continued cell is kept
+            merged = row('\\clvmgf\\cellx1000', 'a') + row('\\clvmrg\\cellx1000', 'b')
+            self.assertEqual(self.spans(merged), [[('ab', None, '2')], []])
+            # a row definition after the cells replaces the one before them
+            after = '\\trowd' + three + '\\pard\\intbl a\\cell b\\cell {\\trowd\\cellx2000\\cellx3000\\row}'
+            self.assertEqual(self.spans(after + row(three, 'c', 'd', 'e'))[0], [('a', '2', None), ('b', None, None)])
+            # very small differences in position are not separate columns
+            uneven = row('\\cellx1000\\cellx2000', 'a', 'b') + row('\\cellx1010\\cellx2000', 'c', 'd')
+            self.assertEqual(self.spans(uneven), [[('a', None, None), ('b', None, None)], [('c', None, None), ('d', None, None)]])
+
+        def test_rows_without_cells(self) -> None:
+            empty = '\\trowd\\cellx2000\\row '
+            table = '\\trowd\\cellx2000\\pard\\intbl a\\cell\\row '
+            for body in (empty, '\\row ', '{' + empty + '}', table + '\\pard b\\par ' + empty):
+                root = self.body_of(body + '\\pard c')
+                self.assertIn('c', ''.join(root.itertext()), body)
+                # no rows outside tables
+                self.assertFalse(root.xpath('.//*[local-name()="row"][not(parent::*[local-name()="table"])]'), body)
 
         def test_unbalanced_braces(self) -> None:
             from calibre.ebooks.rtf2xml.ParseRtf import InvalidRtfException

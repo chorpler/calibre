@@ -15,10 +15,12 @@ from PIL import Image
 from calibre.ebooks.pdb.formatwriter import FormatWriter
 from calibre.ebooks.pdb.header import PdbHeaderBuilder
 from calibre.ebooks.pml.pmlml import PMLMLizer
+from calibre.utils.filenames import ascii_text
 from calibre.utils.localization import _
 from polyglot.builtins import as_bytes
 
 if TYPE_CHECKING:
+    import unittest
     from optparse import Values
 
     from calibre.ebooks.oeb.base import Manifest, Metadata, OEBBook
@@ -29,6 +31,17 @@ IDENTITY = 'PNRdPPrs'
 # This is an arbitrary number that is small enough to work. The actual maximum
 # record size is unknown.
 MAX_RECORD_SIZE = 8192
+
+
+def plain_text_for_pml_code(match: re.Match[bytes]) -> bytes:
+    if match['a'] is not None:
+        # The number is a cp1252 byte value
+        num = int(match['a'])
+        return bytes((num,)) if num < 256 else b''
+    if match['u'] is not None:
+        # Not representable in cp1252, so use an ASCII approximation
+        return ascii_text(chr(int(match['u'], 16))).encode('cp1252', 'replace')
+    return b''
 
 
 class Writer(FormatWriter):
@@ -111,9 +124,7 @@ class Writer(FormatWriter):
                 item += struct.pack('>L', mo.start())
                 text = mo.group('text')
                 # Strip all PML tags from text
-                text = re.sub(rb'\\U[0-9a-z]{4}', b'', text)
-                text = re.sub(rb'\\a\d{3}', b'', text)
-                text = re.sub(rb'\\.', b'', text)
+                text = re.sub(rb'\\(?:a(?P<a>\d{3})|U(?P<u>[0-9a-fA-F]{4})|.)', plain_text_for_pml_code, text)
                 # Add appropriate spacing to denote the various levels of headings
                 if 'val' in mo.groupdict().keys():
                     text = b'%s%s' % (b' ' * 4 * int(mo.group('val')), text)
@@ -191,7 +202,9 @@ class Writer(FormatWriter):
             if len(metadata.publisher) >= 1:
                 publisher = metadata.publisher[0].value
 
-        return as_bytes(f'{title}\x00{author}\x00{copyright}\x00{publisher}\x00{isbn}\x00')
+        from calibre.ebooks.metadata.ereader import encode_metadata
+
+        return encode_metadata(f'{title}\x00{author}\x00{copyright}\x00{publisher}\x00{isbn}\x00')
 
     def _header_record(self, text_count: int, chapter_count: int, link_count: int, image_count: int) -> bytes:
         """
@@ -252,3 +265,93 @@ class Writer(FormatWriter):
             record += struct.pack('>H', 0)  # [54:132]
 
         return record
+
+
+def find_tests() -> unittest.TestSuite:
+    import unittest
+    from optparse import Values
+
+    from calibre.utils.logging import Log
+
+    def write_ereader(title: str, authors: list[str], publisher: str, writer: type[Writer] = Writer) -> io.BytesIO:
+        from types import SimpleNamespace
+        from typing import cast
+
+        from calibre.customize.ui import output_profiles
+        from calibre.ebooks.oeb.base import XHTML_MIME, XHTML_NS, OEBBook
+
+        oeb = OEBBook(Log())
+        oeb.metadata.add('title', title)
+        for author in authors:
+            oeb.metadata.add('creator', author)
+        oeb.metadata.add('publisher', publisher)
+        html = f'<html xmlns="{XHTML_NS}"><head><title>t</title></head><body><p>Hello world</p></body></html>'
+        oeb.spine.add(oeb.manifest.add('i0', 'index.html', XHTML_MIME, data=html))
+        profile = next(x for x in output_profiles() if x.short_name == 'default')
+        opts = SimpleNamespace(inline_toc=False, remove_paragraph_spacing=False, output_profile=profile)
+        stream = io.BytesIO()
+        writer(cast('Values', opts), Log()).write_content(oeb, stream, oeb.metadata)
+        return stream
+
+    class EreaderWriterTest(unittest.TestCase):
+        def test_ereader_metadata(self) -> None:
+            from calibre.ebooks.metadata import MetaInformation
+            from calibre.ebooks.metadata.ereader import get_metadata, set_metadata
+
+            stream = write_ereader('Café & Crème: Vol. (1)', ['José Núñez', "Ann O'Neil"], 'Éditions Gallimard')
+            mi = get_metadata(stream, extract_cover=False)
+            self.assertEqual(mi.title, 'Café & Crème: Vol. (1)')
+            self.assertEqual(mi.authors, ['José Núñez', "Ann O'Neil"])
+            self.assertEqual(mi.publisher, 'Éditions Gallimard')
+
+            set_metadata(stream, MetaInformation('Ærø (2nd ed.)', ['Zoë Ünder']))
+            mi = get_metadata(stream, extract_cover=False)
+            self.assertEqual(mi.title, 'Ærø (2nd ed.)')
+            self.assertEqual(mi.authors, ['Zoë Ünder'])
+            self.assertEqual(mi.publisher, 'Éditions Gallimard')
+
+            # Characters not in cp1252 are replaced with an ASCII approximation
+            stream = write_ereader('三體', ['劉慈欣', 'Ken Liu'], 'Ελληνικά')
+            mi = get_metadata(stream, extract_cover=False)
+            self.assertEqual((mi.title, mi.authors, mi.publisher), ('San Ti', ['Liu Ci Xin', 'Ken Liu'], 'Ellenika'))
+            set_metadata(stream, MetaInformation('三體 Ærø', ['Zoë Ünder']))
+            mi = get_metadata(stream, extract_cover=False)
+            self.assertEqual((mi.title, mi.authors), ('San Ti Ærø', ['Zoë Ünder']))
+
+            # Decomposed accented letters are not lost
+            mi = get_metadata(write_ereader('Cafe\u0301', ['Zoe\u0308'], ''), extract_cover=False)
+            self.assertEqual((mi.title, mi.authors), ('Café', ['Zoë']))
+
+            # Only & separates authors
+            authors = ['Dungeons and Dragons', 'Simon & Schuster']
+            mi = get_metadata(write_ereader('t', authors, ''), extract_cover=False)
+            self.assertEqual(mi.authors, authors)
+
+            # Spaces that are part of the text are preserved
+            mi = get_metadata(write_ereader('a  b 三: c', ['劉'], ''), extract_cover=False)
+            self.assertEqual((mi.title, mi.authors), ('a  b San: c', ['Liu']))
+
+            # cp1252 text that happens to also be valid UTF-8
+            for title in ('LIBERTÉ\xa0: 1', 'NESTLÉ®'):
+                mi = get_metadata(write_ereader(title, ['a'], ''), extract_cover=False)
+                self.assertEqual(mi.title, title)
+
+            # Control characters are removed
+            mi = get_metadata(write_ereader('Caf\x7fé', ['Zo\të'], 'Ærø'), extract_cover=False)
+            self.assertEqual((mi.title, mi.authors), ('Café', ['Zoë']))
+
+            # Files written by older versions of calibre have UTF-8 metadata
+            class UTF8Writer(Writer):
+                def _metadata(self, metadata: Metadata | None) -> bytes:
+                    return super()._metadata(metadata).decode('cp1252').encode('utf-8')
+
+            mi = get_metadata(write_ereader('Café', ['Zoë'], 'Ærø', UTF8Writer), extract_cover=False)
+            self.assertEqual((mi.title, mi.authors, mi.publisher), ('Café', ['Zoë'], 'Ærø'))
+
+        def test_ereader_index_titles(self) -> None:
+            pml = rb'\x\BD\U011Bkuji\B caf\a233 \U05E9\x'
+            (item,) = Writer(Values(), Log())._index_item(rb'(?s)\\x(?P<text>.+?)\\x', pml)
+            # The first four bytes are the offset of the title
+            self.assertEqual(item[4:], b'Dekuji caf\xe9 sh\x00')
+
+    return unittest.defaultTestLoader.loadTestsFromTestCase(EreaderWriterTest)

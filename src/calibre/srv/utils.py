@@ -14,6 +14,7 @@ from urllib.parse import quote as urlquote
 
 from calibre import prints
 from calibre.constants import iswindows
+from calibre.ebooks.conversion.archives import RECIPE_FMTS
 from calibre.srv.errors import HTTPNotFound
 from calibre.utils.localization import get_translator
 from calibre.utils.logging import ThreadSafeLog
@@ -24,7 +25,7 @@ from polyglot.binary import from_hex_unicode as decode_name  # ruff: ignore[unus
 from polyglot.builtins import as_unicode
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from calibre.db.cache import Cache
     from calibre.prints import PrintKwargs
@@ -256,23 +257,34 @@ def parse_http_dict(header_val: str | None) -> dict[str, str]:
     return ans
 
 
-def sort_q_values(header_val: str | None) -> Sequence[str]:
-    "Get sorted items from an HTTP header of type: a;q=0.5, b;q=0.7..."
+def parse_q_value(params: Iterable[str]) -> float:
+    "The quality value from the parameters of an item in an Accept* header. An invalid value means not acceptable"
+    for param in params:
+        name, _sep, val = param.partition('=')
+        if name.strip().lower() == 'q':
+            try:
+                q = float(val)
+            except ValueError:
+                return 0.0
+            return q if 0 <= q <= 1 else 0.0  # also rejects nan
+    return 1.0
+
+
+def parse_q_values(header_val: str | None) -> Sequence[tuple[str, float]]:
+    "Parse an HTTP header of type: a;q=0.5, b;q=0.7... into (item, q) pairs sorted by descending q"
     if not header_val:
         return []
 
     def item(x: str) -> tuple[str, float]:
-        e, r = x.partition(';')[::2]
-        p, v = r.partition('=')[::2]
-        q = 1.0
-        if p == 'q' and v:
-            try:
-                q = max(0.0, min(1.0, float(v.strip())))
-            except Exception:
-                pass
-        return e.strip(), q
+        e, *params = x.split(';')
+        return e.strip(), parse_q_value(params)
 
-    return tuple(map(itemgetter(0), sorted(map(item, parse_http_list(header_val)), key=itemgetter(1), reverse=True)))
+    return sorted(map(item, parse_http_list(header_val)), key=itemgetter(1), reverse=True)
+
+
+def sort_q_values(header_val: str | None) -> Sequence[str]:
+    "Get sorted items from an HTTP header of type: a;q=0.5, b;q=0.7... Items with q=0 are not acceptable and are dropped"
+    return tuple(e for e, q in parse_q_values(header_val) if q > 0)
 
 
 def eintr_retry_call[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
@@ -478,8 +490,11 @@ class Accumulator:  # {{{
 def is_recipe_fmt(fmt: str) -> bool:
     # Recipes are python source code, so they must never be accepted from or
     # processed on behalf of remote clients as they allow code execution
-    fmt = fmt.lower().lstrip('.').removeprefix('original_')
-    return fmt in ('recipe', 'downloaded_recipe')
+    # The conversion pipeline uses only the part after the last period as the
+    # format. Formats are stored upper cased, and some non-ASCII characters
+    # become ASCII when upper cased, for example: ı -> I
+    fmt = fmt.upper().lower().rpartition('.')[-1]
+    return fmt.replace('original_', '') in RECIPE_FMTS
 
 
 def get_db(ctx: Context, rd: RequestData, library_id: str | None) -> Cache:
